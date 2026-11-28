@@ -310,5 +310,13 @@ main(int argc, char **argv)
 
 	lkpi_core_init();
 	lkpi_log_sink_register(log_sink);
-	return self_test(fw_dir);
+	{
+		int rc = self_test(fw_dir);
+
+		/* The self-test leaves the driver's async URBs armed; a
+		 * graceful teardown races them.  The process exit releases the
+		 * USB interface, which is all the self-test needs. */
+		fflush(NULL);
+		_exit(rc == 0 ? 0 : 1);
+	}
 }

@@ -14,6 +14,7 @@
  */
 #include <errno.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +29,15 @@
 
 #include "lkpi_usb_backend.h"
 #include "linuxkpi_usb.h"
+
+static uint64_t
+now_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
 
 /* usleep() is not declared under strict POSIX on FreeBSD; the backend only
  * needs millisecond sleeps. */
@@ -79,6 +89,7 @@ struct uwifi_libusb {
 	pthread_t		event_thread;
 	int			event_thread_started;
 	volatile int		stop;
+	int			debug;
 };
 
 static struct uwifi_libusb *g_uwifi_usb;
@@ -172,6 +183,87 @@ xfer_complete(struct libusb_transfer *xfer)
 /* the seam                                                            */
 /* ------------------------------------------------------------------ */
 
+/*
+ * The FreeBSD base libusb's synchronous helpers (libusb_control_transfer et
+ * al.) run their own internal event pump; with the backend's dedicated event
+ * thread also pumping the same context, control transfers never completed on
+ * FreeBSD (register reads returned -110; later a hard hang).  Every sync
+ * transfer now goes through the event thread: submit asynchronously and wait
+ * on a semaphore for the callback.  The libusb API is thread-safe; the event
+ * thread is the only event pump.
+ */
+struct uwifi_sync_wait {
+	sem_t	sem;
+	int	status;		/* libusb_transfer_status */
+	int	actual;
+	int	done;
+};
+
+static void LIBUSB_CALL
+sync_xfer_complete(struct libusb_transfer *xfer)
+{
+	struct uwifi_sync_wait *w = xfer->user_data;
+
+	if (w != NULL) {
+		w->status = xfer->status;
+		w->actual = (int)xfer->actual_length;
+		w->done = 1;
+		sem_post(&w->sem);
+	}
+}
+
+static int
+uwifi_libusb_sync_xfer(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
+    int timeout_ms, int *actual_out)
+{
+	struct uwifi_sync_wait w;
+	struct timespec ts;
+	int rc;
+
+	(void)usb;
+	memset(&w, 0, sizeof(w));
+	if (sem_init(&w.sem, 0, 0) != 0)
+		return -LKPI_USB_BE_ERR_NOMEM;
+	xfer->user_data = &w;
+	rc = libusb_submit_transfer(xfer);
+	if (rc != 0) {
+		sem_destroy(&w.sem);
+		return map_libusb_error(rc);
+	}
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += (time_t)((timeout_ms + 1000) / 1000);
+	if (sem_timedwait(&w.sem, &ts) != 0) {
+		/* cancel and give the callback a moment to run before the
+		 * transfer (and this stack frame) goes away */
+		(void)libusb_cancel_transfer(xfer);
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec += 2;
+		(void)sem_timedwait(&w.sem, &ts);
+	}
+	sem_destroy(&w.sem);
+	if (actual_out != NULL)
+		*actual_out = w.actual;
+	if (!w.done)
+		return -LKPI_USB_BE_ERR_TIMEOUT;
+	switch (w.status) {
+	case LIBUSB_TRANSFER_COMPLETED:
+		return 0;
+	case LIBUSB_TRANSFER_TIMED_OUT:
+		return -LKPI_USB_BE_ERR_TIMEOUT;
+	case LIBUSB_TRANSFER_CANCELLED:
+		return -LKPI_USB_BE_ERR_TIMEOUT;
+	case LIBUSB_TRANSFER_STALL:
+		return -LKPI_USB_BE_ERR_STALL;
+	case LIBUSB_TRANSFER_NO_DEVICE:
+		return -LKPI_USB_BE_ERR_NODEV;
+	case LIBUSB_TRANSFER_OVERFLOW:
+		return -LKPI_USB_BE_ERR_STALL;
+	default:
+		return -LKPI_USB_BE_ERR_IO;
+	}
+}
+
+
 static int
 uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 {
@@ -207,23 +299,34 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 		return rc >= 0 ? 0 : be->errorcode;
 	}
 
-	/* Synchronous lane: the caller blocks for the result. */
+	/* Synchronous lane: the caller blocks for the result.  Submitted
+	 * asynchronously and waited for, because the sync libusb helpers'
+	 * internal event pump conflicts with the backend's event thread on
+	 * FreeBSD (see uwifi_libusb_sync_xfer). */
 	if (be->timeout != 0) {
+		struct libusb_transfer *xfer;
 		int actual = 0;
-		unsigned char *buf = be->transfer_buffer;
 
+		xfer = libusb_alloc_transfer(0);
+		if (xfer == NULL)
+			return -LKPI_USB_BE_ERR_NOMEM;
 		if (ep->type == USB_ENDPOINT_XFER_INT) {
-			rc = libusb_interrupt_transfer(usb->dev.handle, ep->addr,
-			    buf, (int)be->transfer_buffer_length, &actual,
-			    (int)be->timeout);
+			libusb_fill_interrupt_transfer(xfer, usb->dev.handle,
+			    ep->addr, be->transfer_buffer,
+			    (int)be->transfer_buffer_length, sync_xfer_complete,
+			    NULL, (int)be->timeout);
 		} else {
-			rc = libusb_bulk_transfer(usb->dev.handle, ep->addr,
-			    buf, (int)be->transfer_buffer_length, &actual,
-			    (int)be->timeout);
+			libusb_fill_bulk_transfer(xfer, usb->dev.handle,
+			    ep->addr, be->transfer_buffer,
+			    (int)be->transfer_buffer_length, sync_xfer_complete,
+			    NULL, (int)be->timeout);
 		}
+		rc = uwifi_libusb_sync_xfer(usb, xfer, (int)be->timeout,
+		    &actual);
+		libusb_free_transfer(xfer);
 		be->actual_length = actual > 0 ? (size_t)actual : 0;
-		be->errorcode = rc >= 0 ? 0 : map_libusb_error(rc);
-		return rc >= 0 ? 0 : be->errorcode;
+		be->errorcode = rc;
+		return rc;
 	}
 
 	/* Asynchronous bulk/interrupt lane. */
@@ -286,18 +389,68 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
     const struct lkpi_usb_setup_packet *setup, void *buffer)
 {
 	struct uwifi_libusb *usb = ctx;
+	struct libusb_transfer *xfer;
+	uint8_t *ctrl_buf;
+	bool is_in;
+	uint64_t t0 = now_us();
+	int actual = 0;
+	int data_actual;
 	int rc;
 
 	(void)port;
 	if (usb == NULL || setup == NULL)
 		return -LKPI_USB_BE_ERR_INVAL;
-	rc = libusb_control_transfer(usb->dev.handle, setup->bmRequestType,
-	    setup->bRequest, setup->wValue, setup->wIndex, buffer,
-	    setup->wLength, 5000);
+	/*
+	 * The control transfer's buffer is the 8-byte setup followed by the
+	 * data stage.  libusb's fill_control_transfer differs between the
+	 * upstream API (separate setup/buffer/length) and FreeBSD base (one
+	 * combined buffer); keep one combined buffer either way.
+	 */
+	ctrl_buf = calloc(1, LIBUSB_CONTROL_SETUP_SIZE + setup->wLength);
+	if (ctrl_buf == NULL)
+		return -LKPI_USB_BE_ERR_NOMEM;
+	libusb_fill_control_setup(ctrl_buf, setup->bmRequestType,
+	    setup->bRequest, setup->wValue, setup->wIndex, setup->wLength);
+	is_in = (setup->bmRequestType & 0x80) != 0;
+	if (!is_in && setup->wLength != 0)
+		memcpy(ctrl_buf + LIBUSB_CONTROL_SETUP_SIZE, buffer,
+		    setup->wLength);
+	xfer = libusb_alloc_transfer(0);
+	if (xfer == NULL) {
+		free(ctrl_buf);
+		return -LKPI_USB_BE_ERR_NOMEM;
+	}
+#ifdef __FreeBSD__
+	libusb_fill_control_transfer(xfer, usb->dev.handle, ctrl_buf,
+	    sync_xfer_complete, NULL, 5000);
+#else
+	libusb_fill_control_transfer(xfer, usb->dev.handle, ctrl_buf,
+	    ctrl_buf + LIBUSB_CONTROL_SETUP_SIZE, setup->wLength,
+	    sync_xfer_complete, NULL, 5000);
+#endif
+	rc = uwifi_libusb_sync_xfer(usb, xfer, 5000, &actual);
+	libusb_free_transfer(xfer);
+	if (rc == 0 && is_in && setup->wLength != 0) {
+		data_actual = actual - LIBUSB_CONTROL_SETUP_SIZE;
+		if (data_actual < 0)
+			data_actual = 0;
+		if (data_actual < (int)setup->wLength) {
+			rc = -LKPI_USB_BE_ERR_SHORT;
+		} else {
+			memcpy(buffer, ctrl_buf + LIBUSB_CONTROL_SETUP_SIZE,
+			    setup->wLength);
+		}
+	}
+	if (usb->debug)
+		fprintf(stderr,
+		    "[usb] ctrl bm=%02x req=%02x val=%04x idx=%04x len=%u "
+		    "rc=%d actual=%d %lluus\n",
+		    setup->bmRequestType, setup->bRequest, setup->wValue,
+		    setup->wIndex, (unsigned)setup->wLength, rc, actual,
+		    (unsigned long long)(now_us() - t0));
+	free(ctrl_buf);
 	if (rc < 0)
-		return map_libusb_error(rc);
-	if (setup->wLength != 0 && rc != setup->wLength)
-		return -LKPI_USB_BE_ERR_SHORT;
+		return rc;
 	return 0;
 }
 
@@ -705,6 +858,7 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	 * (no TX status, RX URBs time out).  Flip it before the probe. */
 	lkpi_usb_force_sync_set(false);
 	usb->stop = 0;
+	usb->debug = getenv("UWIFI_LIBUSB_DEBUG") != NULL;
 	if (pthread_create(&usb->event_thread, NULL,
 	    uwifi_libusb_event_thread, usb) != 0) {
 		snprintf(err, errlen, "cannot start libusb event thread");
