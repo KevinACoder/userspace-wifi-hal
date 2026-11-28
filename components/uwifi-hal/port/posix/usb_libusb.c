@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <libusb-1.0/libusb.h>
@@ -27,6 +28,18 @@
 
 #include "lkpi_usb_backend.h"
 #include "linuxkpi_usb.h"
+
+/* usleep() is not declared under strict POSIX on FreeBSD; the backend only
+ * needs millisecond sleeps. */
+static void
+uwifi_sleep_ms(unsigned int ms)
+{
+	struct timespec ts;
+
+	ts.tv_sec = ms / 1000u;
+	ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+	(void)nanosleep(&ts, NULL);
+}
 
 /* ------------------------------------------------------------------ */
 /* objects handed to the engine                                        */
@@ -431,7 +444,7 @@ zerocd_switch(libusb_context *ctx)
 	}
 	libusb_close(h);
 	if (sent)
-		usleep(1500 * 1000);
+		uwifi_sleep_ms(1500);
 	return sent ? 0 : LIBUSB_ERROR_OTHER;
 }
 
@@ -644,7 +657,7 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 			if (libusb_find(usb->dev.libusb, UWIFI_WIFI_VID, pid,
 			    &ldev) == 0)
 				break;
-			usleep(150 * 1000);
+			uwifi_sleep_ms(150);
 		}
 		if (ldev == NULL) {
 			snprintf(err, errlen,

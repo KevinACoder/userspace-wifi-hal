@@ -14,3 +14,11 @@ imported; `port/posix` supplies the CMSIS-RTOS2 facade and
 `port/posix/usb_libusb.c` supplies the USB backend.
 
 The imported `rtw88` driver is verbatim (see `drivers/rtw88/UPSTREAM`).
+
+## Portability notes
+
+- `linuxkpi/include/linux/types.h`: the legacy `u_int8_t`..`u_int64_t`
+  typedefs are guarded with `#ifndef __FreeBSD__`; FreeBSD's `<sys/types.h>`
+  already defines them (its `u_int64_t` is `unsigned long`, the imported
+  spelling is `u64`/`unsigned long long`), so the FreeBSD cross build needs a
+  single owner for the names.

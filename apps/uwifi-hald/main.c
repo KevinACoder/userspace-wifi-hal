@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <linux/skbuff.h>
@@ -44,6 +45,16 @@ extern const struct rtw_chip_info rtw8821c_hw_spec;
 /* ------------------------------------------------------------------ */
 /* logging                                                             */
 /* ------------------------------------------------------------------ */
+
+static void
+uwifi_sleep_ms(unsigned int ms)
+{
+	struct timespec ts;
+
+	ts.tv_sec = ms / 1000u;
+	ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+	(void)nanosleep(&ts, NULL);
+}
 
 static void
 log_sink(ulog_level_t level, const char *line)
@@ -231,7 +242,7 @@ self_test(const char *fw_dir)
 		     hw->wiphy->perm_addr[2] | hw->wiphy->perm_addr[3] |
 		     hw->wiphy->perm_addr[4] | hw->wiphy->perm_addr[5]) != 0)
 			break;
-		usleep(100 * 1000);
+		uwifi_sleep_ms(100);
 	}
 
 	printf("self-test: vendor=%04x:%04x\n", 0x0bda, 0xc820);

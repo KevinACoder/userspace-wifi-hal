@@ -25,6 +25,16 @@ STACK_OPS_TEST	:= $(HOST_DIR)/test_stack_ops
 HAL_BIN		:= $(HAL_DIR)/uwifi-hald
 HWSIM_BIN	:= $(BUILD_DIR)/hwsim/uwifi-hwsim
 
+# FreeBSD/arm64 static build (the product path).  The sysroot is the lab's
+# installed FreeBSD base; clang/lld are host tools that cross to the target.
+FREEBSD_SYSROOT	?= ../freeipc-bsd/work/freebsd-aarch64/install
+FREEBSD_LLVM	?= /usr/lib/llvm-20/bin
+FREEBSD_TARGET	?= --target=aarch64-unknown-freebsd16.0
+FREEBSD_CC	?= $(FREEBSD_LLVM)/clang
+FREEBSD_DIR	:= $(BUILD_DIR)/freebsd
+FREEBSD_BIN	:= $(FREEBSD_DIR)/uwifi-hald
+FREEBSD_SHIM	:= adapters/freebsd/include-shim
+
 LK		:= components/uwifi-hal/linuxkpi
 PORT		:= components/uwifi-hal/port/posix
 RTW		:= components/uwifi-hal/drivers/rtw88
@@ -103,6 +113,15 @@ HWSIM_SRCS := $(HAL_CORE_SRCS) \
 	$(HWSIM_DIR)/genl.c
 HWSIM_OBJS := $(patsubst %.c,$(HAL_DIR)/%.o,$(HWSIM_SRCS))
 
+FREEBSD_SRCS := $(HAL_CORE_SRCS) $(APPDIR)/main.c
+FREEBSD_OBJS := $(patsubst %.c,$(FREEBSD_DIR)/%.o,$(FREEBSD_SRCS))
+FREEBSD_CPPFLAGS := -I$(FREEBSD_SHIM) $(HAL_CPPFLAGS)
+FREEBSD_CFLAGS := $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
+		  -fuse-ld=lld -B$(FREEBSD_LLVM) -static -pthread \
+		  -include stdlib.h -include string.h -include stdio.h \
+		  -include unistd.h -include time.h
+FREEBSD_LIBS := -L$(FREEBSD_SYSROOT)/usr/lib -lusb -lpthread -lrt -lm
+
 .PHONY: all host hal bsd-only check-license check-public-language clean \
 	linux-aarch64 linux-hwsim freebsd-aarch64
 
@@ -158,6 +177,12 @@ $(HWSIM_BIN): $(HWSIM_OBJS)
 	@mkdir -p $(dir $@)
 	$(CC) -o $@ $(HWSIM_OBJS) $(HAL_LIBS)
 
-freebsd-aarch64:
-	@echo "the FreeBSD adapter lands after the Linux radio gate; see docs/ARCHITECTURE.md" >&2
-	@exit 1
+freebsd-aarch64: $(FREEBSD_BIN)
+
+$(FREEBSD_BIN): $(FREEBSD_OBJS)
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(FREEBSD_CFLAGS) -o $@ $(FREEBSD_OBJS) $(FREEBSD_LIBS)
+
+$(FREEBSD_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(FREEBSD_CPPFLAGS) $(FREEBSD_CFLAGS) -c $< -o $@
