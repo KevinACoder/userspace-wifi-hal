@@ -27,6 +27,7 @@
 #include <sys/queue.h>
 #include <sys/socket.h>
 #include <sys/systm.h>
+#include <sys/taskqueue.h>
 
 #include <net/if.h>
 #include <net/if_media.h>
@@ -53,6 +54,13 @@ struct uwifi_tx {
 	TAILQ_ENTRY(uwifi_tx)	next;
 };
 
+struct uwifi_rx {
+	struct mbuf		*m;
+	int			rssi;
+	int			nf;
+	STAILQ_ENTRY(uwifi_rx)	next;
+};
+
 struct uwifi_softc {
 	struct ieee80211com	ic;
 	struct mtx		sc_mtx;
@@ -60,15 +68,20 @@ struct uwifi_softc {
 	uint32_t		genl_group;
 	int			daemon_up;
 	int			running;
+	int			(*default_newstate)(struct ieee80211vap *,
+				    enum ieee80211_state, int);
 	uint8_t			mac[6];
 	uint64_t		cookie;
 	TAILQ_HEAD(, uwifi_tx)	txq;
 	int			ntx;
+	STAILQ_HEAD(, uwifi_rx)	rxq;
+	struct task		rx_task;
 };
 
 static struct uwifi_softc uwifi_sc;
 
 static void uwifi_parent(struct ieee80211com *);
+static int uwifi_wme_update(struct ieee80211com *);
 static void uwifi_getradiocaps(struct ieee80211com *, int, int *,
     struct ieee80211_channel[]);
 static int uwifi_transmit(struct ieee80211com *, struct mbuf *);
@@ -77,6 +90,7 @@ static int uwifi_raw_xmit(struct ieee80211_node *, struct mbuf *,
 static void uwifi_scan_start(struct ieee80211com *);
 static void uwifi_scan_end(struct ieee80211com *);
 static void uwifi_set_channel(struct ieee80211com *);
+static void uwifi_rx_task(void *, int);
 static struct ieee80211vap *uwifi_vap_create(struct ieee80211com *,
     const char[IFNAMSIZ], int, enum ieee80211_opmode, int,
     const uint8_t[IEEE80211_ADDR_LEN], const uint8_t[IEEE80211_ADDR_LEN]);
@@ -357,6 +371,7 @@ uwifi_rx(struct uwifi_softc *sc, const uint8_t *data, size_t len, int8_t rssi,
 {
 	struct ieee80211com *ic = &sc->ic;
 	struct mbuf *m;
+	struct uwifi_rx *rx;
 
 	(void)freq;
 	if (len < 24 || len > UWIFI_FRAME_MAX)
@@ -367,7 +382,46 @@ uwifi_rx(struct uwifi_softc *sc, const uint8_t *data, size_t len, int8_t rssi,
 	m_copyback(m, 0, len, data);
 	if (m->m_pkthdr.len < (int)len)
 		m->m_pkthdr.len = (int)len;
-	ieee80211_input_all(ic, m, rssi, 0);
+	/*
+	 * The genl command handler runs on the netlink taskqueue: it neither
+	 * holds the net80211 com lock nor serializes with the iv_newstate and
+	 * scan tasks.  Handing the frame to ieee80211_input_all() directly
+	 * races the state machine over vap->iv_bss (seen as a use-after-free
+	 * panic in ieee80211_input_mimo).  Queue it to the net80211 state
+	 * taskqueue (ic_tq) instead, where input and state changes serialize.
+	 */
+	rx = malloc(sizeof(*rx), M_TEMP, M_NOWAIT);
+	if (rx == NULL) {
+		m_freem(m);
+		return;
+	}
+	rx->m = m;
+	rx->rssi = rssi;
+	rx->nf = 0;
+	mtx_lock(&sc->sc_mtx);
+	STAILQ_INSERT_TAIL(&sc->rxq, rx, next);
+	mtx_unlock(&sc->sc_mtx);
+	ieee80211_runtask(ic, &sc->rx_task);
+}
+
+static void
+uwifi_rx_task(void *arg, int pending)
+{
+	struct uwifi_softc *sc = arg;
+	struct uwifi_rx *rx;
+
+	(void)pending;
+	for (;;) {
+		mtx_lock(&sc->sc_mtx);
+		rx = STAILQ_FIRST(&sc->rxq);
+		if (rx != NULL)
+			STAILQ_REMOVE_HEAD(&sc->rxq, next);
+		mtx_unlock(&sc->sc_mtx);
+		if (rx == NULL)
+			break;
+		ieee80211_input_all(&sc->ic, rx->m, rx->rssi, rx->nf);
+		free(rx, M_TEMP);
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -464,6 +518,7 @@ uwifi_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 		IEEE80211_ADDR_COPY(myaddr, mac);
 	else
 		IEEE80211_ADDR_COPY(myaddr, ic->ic_macaddr);
+	sc->default_newstate = vap->iv_newstate;
 	vap->iv_newstate = uwifi_newstate;
 	ieee80211_vap_attach(vap, ieee80211_media_change,
 	    ieee80211_media_status, myaddr);
@@ -481,13 +536,37 @@ uwifi_vap_delete(struct ieee80211vap *vap)
 	free(vap, M_80211_VAP);
 }
 
+/*
+ * The net80211 WME update task (vap_update_wme) calls the com's wme_update
+ * when the vap has no per-vap handler; net80211 provides no default, every
+ * driver must supply one.  The virtual radio has no hardware WME registers:
+ * the HAL's rtw88 owns the EDCA configuration, so this is a no-op.
+ */
+static int
+uwifi_wme_update(struct ieee80211com *ic)
+{
+	(void)ic;
+	return (0);
+}
+
 static int
 uwifi_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 {
 	struct uwifi_softc *sc = vap->iv_ic->ic_softc;
 	int error;
 
-	error = ieee80211_new_state(vap, nstate, arg);
+	/*
+	 * if_uwifi is a virtual radio: the per-opmode net80211 state machine
+	 * (saved in vap_create) does all the protocol work (scan, auth, assoc)
+	 * and calls back into the ic_* hooks, which turn into genl events.
+	 * Calling the public ieee80211_new_state() here would defer the very
+	 * transition this callback is already executing (EINPROGRESS) and trip
+	 * the net80211 KASSERT in ieee80211_newstate_cb().
+	 */
+	if (sc->default_newstate != NULL)
+		error = sc->default_newstate(vap, nstate, arg);
+	else
+		error = 0;
 	if (error == 0) {
 		switch (nstate) {
 		case IEEE80211_S_ASSOC:
@@ -546,6 +625,21 @@ uwifi_genl_attach(struct nlmsghdr *hdr, struct nl_pstate *npt)
 		IEEE80211_ADDR_COPY(sc->ic.ic_macaddr, sc->mac);
 	sc->daemon_up = 1;
 	mtx_unlock(&sc->sc_mtx);
+	/*
+	 * The daemon may attach after the vaps already exist (restart, or a
+	 * late daemon start): replay them so the userspace side builds the
+	 * driver vifs and knows the current radio state.
+	 */
+	{
+		struct ieee80211vap *vap;
+
+		TAILQ_FOREACH(vap, &sc->ic.ic_vaps, iv_next) {
+			uwifi_evt_vif(sc, UWIFI_EVT_VIF_ADD,
+			    (uint8_t)vap->iv_opmode, vap->iv_myaddr);
+		}
+		if (sc->running)
+			uwifi_evt_simple(sc, UWIFI_EVT_START);
+	}
 	return (0);
 }
 
@@ -672,6 +766,8 @@ uwifi_attach(void)
 	memset(sc, 0, sizeof(*sc));
 	mtx_init(&sc->sc_mtx, "uwifi", MTX_NETWORK_LOCK, MTX_DEF);
 	TAILQ_INIT(&sc->txq);
+	STAILQ_INIT(&sc->rxq);
+	TASK_INIT(&sc->rx_task, 0, uwifi_rx_task, sc);
 
 	error = uwifi_genl_register(sc);
 	if (error != 0) {
@@ -690,6 +786,7 @@ uwifi_attach(void)
 	    IEEE80211_HTCAP_MAXAMSDU_3839 | IEEE80211_HTC_HT;
 	ic->ic_txstream = 1;
 	ic->ic_rxstream = 1;
+	ic->ic_wme.wme_update = uwifi_wme_update;
 	ic->ic_getradiocaps = uwifi_getradiocaps;
 	uwifi_getradiocaps(ic, IEEE80211_CHAN_MAX, &ic->ic_nchans,
 	    ic->ic_channels);
@@ -715,7 +812,9 @@ uwifi_detach(void)
 {
 	struct uwifi_softc *sc = &uwifi_sc;
 	struct uwifi_tx *tx;
+	struct uwifi_rx *rx;
 
+	ieee80211_draintask(&sc->ic, &sc->rx_task);
 	ieee80211_ifdetach(&sc->ic);
 	mtx_lock(&sc->sc_mtx);
 	while ((tx = TAILQ_FIRST(&sc->txq)) != NULL) {
@@ -723,6 +822,11 @@ uwifi_detach(void)
 		sc->ntx--;
 		ieee80211_tx_complete(tx->ni, tx->m, 0);
 		free(tx, M_TEMP);
+	}
+	while ((rx = STAILQ_FIRST(&sc->rxq)) != NULL) {
+		STAILQ_REMOVE_HEAD(&sc->rxq, next);
+		m_freem(rx->m);
+		free(rx, M_TEMP);
 	}
 	mtx_unlock(&sc->sc_mtx);
 	uwifi_genl_unregister(sc);

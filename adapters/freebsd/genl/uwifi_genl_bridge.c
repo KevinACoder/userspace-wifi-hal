@@ -85,14 +85,16 @@ static uint8_t
 map_iftype(uint8_t vif_type)
 {
 	switch (vif_type) {
-	case 1: /* IEEE80211_M_IBSS */
+	case 0: /* IEEE80211_M_IBSS */
 		return (NL80211_IFTYPE_ADHOC);
-	case 3: /* IEEE80211_M_STA */
+	case 1: /* IEEE80211_M_STA */
 		return (NL80211_IFTYPE_STATION);
 	case 4: /* IEEE80211_M_HOSTAP */
 		return (NL80211_IFTYPE_AP);
-	case 6: /* IEEE80211_M_MONITOR */
+	case 5: /* IEEE80211_M_MONITOR */
 		return (NL80211_IFTYPE_MONITOR);
+	case 6: /* IEEE80211_M_MBSS */
+		return (NL80211_IFTYPE_MESH_POINT);
 	default:
 		return (NL80211_IFTYPE_STATION);
 	}
@@ -187,11 +189,17 @@ bridge_tx(struct uwifi_genl_event *ev)
 
 	if (ev->frame == NULL || ev->frame_len < 24)
 		return;
-	skb = alloc_skb((unsigned int)ev->frame_len, GFP_KERNEL);
+	/*
+	 * The driver pushes its per-frame transmit descriptor into the skb
+	 * headroom (48 bytes for rtw88).  Frames arriving from the kernel have
+	 * no headroom, so reserve it here.
+	 */
+	skb = alloc_skb((unsigned int)ev->frame_len + 64, GFP_KERNEL);
 	if (skb == NULL) {
 		uwifi_genl_tx_done(g_bridge.genl, ev->cookie, 0, 1);
 		return;
 	}
+	skb_reserve(skb, 64);
 	skb_put(skb, (unsigned int)ev->frame_len);
 	memcpy(skb->data, ev->frame, ev->frame_len);
 	info = IEEE80211_SKB_CB(skb);
