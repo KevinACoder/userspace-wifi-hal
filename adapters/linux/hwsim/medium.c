@@ -237,27 +237,22 @@ uwifi_hwsim_rx(struct uwifi_hwsim *m, struct ieee80211_rx_status *rs,
 	uint8_t *data;
 	size_t len;
 
-	if (m == NULL || !m->started || m->genl == NULL) {
-		kfree_skb(skb);
+	/* The skb is BORROWED: the substitute's rx worker releases it after this
+	 * call (linuxkpi_80211.c, lkpi80211_rx_work: lkpi_skb_free).  Freeing it
+	 * here was the double free that poisoned the skb pool during the scan. */
+	if (m == NULL || !m->started || m->genl == NULL)
 		return;
-	}
-	if (rs->flag & RX_FLAG_FAILED_FCS_CRC) {
-		kfree_skb(skb);
+	if (rs->flag & RX_FLAG_FAILED_FCS_CRC)
 		return;
-	}
 	len = skb->len;
 	data = skb->data;
-	if (len < 24 || len > HWSIM_FRAME_MAX) {
-		kfree_skb(skb);
+	if (len < 24 || len > HWSIM_FRAME_MAX)
 		return;
-	}
 	fc = data[0] | (uint16_t)data[1] << 8;
 	/* Control frames (ACK/CTS/...) are shorter than the 3-address header
 	 * hwsim accepts; the driver's TX status already carries the ACK. */
-	if ((fc & 0x000c) == 0x0004) {
-		kfree_skb(skb);
+	if ((fc & 0x000c) == 0x0004)
 		return;
-	}
 	freq = rs->freq != 0 ? (uint32_t)rs->freq : m->freq;
 	signal = (uint32_t)(int32_t)rs->signal;
 	if (hwsim_debug)
@@ -265,10 +260,8 @@ uwifi_hwsim_rx(struct uwifi_hwsim *m, struct ieee80211_rx_status *rs,
 		    len, freq, rs->signal);
 
 	msg = malloc(sizeof(*msg));
-	if (msg == NULL) {
-		kfree_skb(skb);
+	if (msg == NULL)
 		return;
-	}
 	uwifi_genl_msg_init(m->genl, msg, HWSIM_CMD_FRAME, 0);
 	uwifi_genl_put(msg, HWSIM_ATTR_ADDR_RECEIVER, m->mac, 6);
 	uwifi_genl_put(msg, HWSIM_ATTR_FRAME, data, len);
@@ -277,7 +270,6 @@ uwifi_hwsim_rx(struct uwifi_hwsim *m, struct ieee80211_rx_status *rs,
 	uwifi_genl_put_u32(msg, HWSIM_ATTR_FREQ, freq);
 	uwifi_genl_send(m->genl, msg);
 	free(msg);
-	kfree_skb(skb);
 }
 
 /* The HAL driver finished a frame; answer the kernel's cookie. */
