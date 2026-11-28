@@ -1,0 +1,457 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * Linux mac80211_hwsim medium for the userspace RTL8821CU HAL.
+ *
+ * The kernel's mac80211 (through mac80211_hwsim) owns scan, association,
+ * WPA2 key handling, DHCP and IP on the wlanX it creates.  This file is the
+ * wire between that radio and the chip:
+ *
+ *   kernel hwsim  --HWSIM_CMD_FRAME-->  tune + HAL TX  -->  chip
+ *   chip  --HAL RX-->  HWSIM_CMD_FRAME  -->  kernel hwsim
+ *   HAL TX completion  --HWSIM_CMD_TX_INFO_FRAME-->  kernel hwsim
+ *
+ * It is deliberately small: one radio, one vif, the frame path and the TX
+ * status.  Channel tuning follows the frequency the kernel puts on each
+ * outgoing frame (the SW-scan and management paths carry it), so scan works
+ * without a channel-following thread.
+ */
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <linux/skbuff.h>
+#include <linux/etherdevice.h>
+#include <net/mac80211.h>
+
+#include "linuxkpi_80211.h"
+#include "mac80211_hwsim.h"
+#include "genl.h"
+#include "medium.h"
+
+#define TX_PENDING_MAX		256
+#define TX_STATUS_TIMEOUT_MS	300
+#define HWSIM_FRAME_MAX		2400
+
+static int hwsim_debug;
+
+struct tx_pending {
+	uint64_t cookie;
+	uint32_t flags;
+	struct sk_buff *skb;
+	struct hwsim_tx_rate rates[IEEE80211_TX_MAX_RATES];
+	uint64_t sent_ms;
+	bool noack;
+};
+
+struct uwifi_hwsim {
+	struct uwifi_genl *genl;
+	struct ieee80211_hw *hw;
+	struct ieee80211_vif *vif;
+	uint8_t mac[6];
+	char name[64];
+	uint32_t freq;
+	bool started;
+
+	pthread_mutex_t lock;
+	struct tx_pending pending[TX_PENDING_MAX];
+	size_t n_pending;
+};
+
+static uint64_t
+now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static uint8_t
+freq_to_chan(uint32_t freq)
+{
+	if (freq >= 2412 && freq <= 2484)
+		return (uint8_t)((freq - 2407) / 5);
+	if (freq >= 5000 && freq < 5925)
+		return (uint8_t)((freq - 5000) / 5);
+	if (freq >= 5955 && freq <= 7115)
+		return (uint8_t)((freq - 5950) / 5);
+	return 0;
+}
+
+static uint8_t
+freq_band(uint32_t freq)
+{
+	if (freq < 3000)
+		return NL80211_BAND_2GHZ;
+	if (freq >= 5955 && freq <= 7115)
+		return NL80211_BAND_6GHZ;
+	return NL80211_BAND_5GHZ;
+}
+
+static int
+medium_tune(struct uwifi_hwsim *m, uint32_t freq)
+{
+	uint8_t chan;
+
+	if (m->hw == NULL || freq == 0 || freq == m->freq)
+		return 0;
+	chan = freq_to_chan(freq);
+	if (chan == 0)
+		return -EINVAL;
+	if (lkpi80211_drv_config_channel(m->hw, freq, chan, freq_band(freq),
+	    NL80211_CHAN_WIDTH_20, 0) != 0)
+		return -EIO;
+	m->freq = freq;
+	return 0;
+}
+
+/* Tell mac80211_hwsim what happened to a frame the radio sent. */
+static void
+medium_tx_info(struct uwifi_hwsim *m, const struct tx_pending *p, bool acked)
+{
+	struct uwifi_genl_msg *msg;
+	struct hwsim_tx_rate rates[IEEE80211_TX_MAX_RATES];
+	unsigned int i;
+
+	msg = malloc(sizeof(*msg));
+	if (msg == NULL)
+		return;
+	memcpy(rates, p->rates, sizeof(rates));
+	if (acked) {
+		if (rates[0].count == 0)
+			rates[0].count = 1;
+		for (i = 1; i < IEEE80211_TX_MAX_RATES; i++)
+			rates[i].idx = -1;
+	}
+
+	uwifi_genl_msg_init(m->genl, msg, HWSIM_CMD_TX_INFO_FRAME, 0);
+	uwifi_genl_put(msg, HWSIM_ATTR_ADDR_TRANSMITTER, m->mac, 6);
+	uwifi_genl_put_u32(msg, HWSIM_ATTR_FLAGS,
+	    p->flags | (acked ? HWSIM_TX_STAT_ACK : 0));
+	uwifi_genl_put_u32(msg, HWSIM_ATTR_SIGNAL, (uint32_t)-50);
+	uwifi_genl_put(msg, HWSIM_ATTR_TX_INFO, rates, sizeof(rates));
+	uwifi_genl_put_u64(msg, HWSIM_ATTR_COOKIE, p->cookie);
+	uwifi_genl_send(m->genl, msg);
+	free(msg);
+}
+
+/* A frame from the kernel radio: tune, hand it to the HAL driver, remember
+ * the cookie so the driver's TX completion can answer hwsim. */
+static void
+medium_frame_from_radio(struct uwifi_hwsim *m,
+    const struct uwifi_genl_attr *attrs)
+{
+	const struct uwifi_genl_attr *f = &attrs[HWSIM_ATTR_FRAME];
+	struct hwsim_tx_rate rates[IEEE80211_TX_MAX_RATES];
+	struct tx_pending p;
+	struct sk_buff *skb;
+	const uint8_t *data;
+	uint32_t freq;
+	uint16_t fc;
+	size_t i, len;
+
+	if (m->hw == NULL || m->vif == NULL || !m->started)
+		return;
+	if (attrs[HWSIM_ATTR_ADDR_TRANSMITTER].len != 6 ||
+	    memcmp(attrs[HWSIM_ATTR_ADDR_TRANSMITTER].data, m->mac, 6) != 0)
+		return;
+	if (f->data == NULL || f->len < 24 || f->len > HWSIM_FRAME_MAX)
+		return;
+	data = f->data;
+	len = f->len;
+
+	freq = uwifi_genl_u32(&attrs[HWSIM_ATTR_FREQ]);
+	if (hwsim_debug)
+		fprintf(stderr, "hwsim: tx frame len=%zu freq=%u\n", len, freq);
+	(void)medium_tune(m, freq);
+
+	memset(&p, 0, sizeof(p));
+	p.cookie = uwifi_genl_u64(&attrs[HWSIM_ATTR_COOKIE]);
+	p.flags = uwifi_genl_u32(&attrs[HWSIM_ATTR_FLAGS]);
+	for (i = 0; i < IEEE80211_TX_MAX_RATES; i++)
+		rates[i].idx = -1;
+	if (attrs[HWSIM_ATTR_TX_INFO].data != NULL)
+		memcpy(rates, attrs[HWSIM_ATTR_TX_INFO].data,
+		    attrs[HWSIM_ATTR_TX_INFO].len < sizeof(rates) ?
+		    attrs[HWSIM_ATTR_TX_INFO].len : sizeof(rates));
+	memcpy(p.rates, rates, sizeof(p.rates));
+	fc = data[0] | (uint16_t)data[1] << 8;
+	p.noack = (p.flags & HWSIM_TX_CTL_NO_ACK) != 0 || (data[4] & 1);
+	p.sent_ms = now_ms();
+
+	{
+		unsigned int headroom = m->hw->extra_tx_headroom;
+
+		if (headroom < 64)
+			headroom = 64;
+		skb = dev_alloc_skb((unsigned int)len + headroom);
+		if (skb == NULL)
+			return;
+		skb_reserve(skb, headroom);
+		memcpy(skb_put(skb, (unsigned int)len), data, len);
+	}
+
+	if (!p.noack) {
+		pthread_mutex_lock(&m->lock);
+		if (m->n_pending < TX_PENDING_MAX) {
+			p.skb = skb;
+			m->pending[m->n_pending++] = p;
+		} else {
+			p.noack = true;
+		}
+		pthread_mutex_unlock(&m->lock);
+	}
+
+	lkpi80211_drv_tx(m->hw, m->vif, NULL, skb);
+	if (hwsim_debug)
+		fprintf(stderr, "hwsim: drv_tx returned for frame len=%zu\n", len);
+	if (p.noack)
+		medium_tx_info(m, &p, false);
+	(void)fc;
+}
+
+static void
+medium_hwsim_cb(void *ctx, uint8_t cmd, const struct uwifi_genl_attr *attrs,
+    int max)
+{
+	struct uwifi_hwsim *m = ctx;
+
+	(void)max;
+	if (cmd == HWSIM_CMD_FRAME)
+		medium_frame_from_radio(m, attrs);
+}
+
+/* The HAL received a frame on air: inject it into the kernel radio. */
+void
+uwifi_hwsim_rx(struct uwifi_hwsim *m, struct ieee80211_rx_status *rs,
+    struct sk_buff *skb)
+{
+	struct uwifi_genl_msg *msg;
+	uint32_t freq, signal;
+	uint16_t fc;
+	uint8_t *data;
+	size_t len;
+
+	if (m == NULL || !m->started || m->genl == NULL) {
+		kfree_skb(skb);
+		return;
+	}
+	if (rs->flag & RX_FLAG_FAILED_FCS_CRC) {
+		kfree_skb(skb);
+		return;
+	}
+	len = skb->len;
+	data = skb->data;
+	if (len < 24 || len > HWSIM_FRAME_MAX) {
+		kfree_skb(skb);
+		return;
+	}
+	fc = data[0] | (uint16_t)data[1] << 8;
+	/* Control frames (ACK/CTS/...) are shorter than the 3-address header
+	 * hwsim accepts; the driver's TX status already carries the ACK. */
+	if ((fc & 0x000c) == 0x0004) {
+		kfree_skb(skb);
+		return;
+	}
+	freq = rs->freq != 0 ? (uint32_t)rs->freq : m->freq;
+	signal = (uint32_t)(int32_t)rs->signal;
+	if (hwsim_debug)
+		fprintf(stderr, "hwsim: rx frame len=%zu freq=%u signal=%d\n",
+		    len, freq, rs->signal);
+
+	msg = malloc(sizeof(*msg));
+	if (msg == NULL) {
+		kfree_skb(skb);
+		return;
+	}
+	uwifi_genl_msg_init(m->genl, msg, HWSIM_CMD_FRAME, 0);
+	uwifi_genl_put(msg, HWSIM_ATTR_ADDR_RECEIVER, m->mac, 6);
+	uwifi_genl_put(msg, HWSIM_ATTR_FRAME, data, len);
+	uwifi_genl_put_u32(msg, HWSIM_ATTR_RX_RATE, 0);
+	uwifi_genl_put_u32(msg, HWSIM_ATTR_SIGNAL, signal);
+	uwifi_genl_put_u32(msg, HWSIM_ATTR_FREQ, freq);
+	uwifi_genl_send(m->genl, msg);
+	free(msg);
+	kfree_skb(skb);
+}
+
+/* The HAL driver finished a frame; answer the kernel's cookie. */
+void
+uwifi_hwsim_tx_complete(struct uwifi_hwsim *m, struct sk_buff *skb)
+{
+	struct tx_pending p;
+	bool found = false, acked;
+	size_t i;
+
+	if (m == NULL)
+		return;
+	acked = (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_STAT_ACK) != 0;
+
+	pthread_mutex_lock(&m->lock);
+	for (i = 0; i < m->n_pending; i++) {
+		if (m->pending[i].skb == skb) {
+			p = m->pending[i];
+			m->pending[i] = m->pending[--m->n_pending];
+			found = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&m->lock);
+
+	if (found) {
+		if (hwsim_debug)
+			fprintf(stderr, "hwsim: tx done acked=%d\n", acked);
+		medium_tx_info(m, &p, acked);
+	}
+}
+
+/* Frames whose driver completion never came still have to release the
+ * kernel's cookie, or the hwsim TX queue stalls. */
+static void
+medium_sweep(struct uwifi_hwsim *m, uint64_t now)
+{
+	struct tx_pending expired[TX_PENDING_MAX];
+	size_t n = 0, keep = 0, i;
+
+	pthread_mutex_lock(&m->lock);
+	for (i = 0; i < m->n_pending; i++) {
+		if (now - m->pending[i].sent_ms >= TX_STATUS_TIMEOUT_MS)
+			expired[n++] = m->pending[i];
+		else
+			m->pending[keep++] = m->pending[i];
+	}
+	m->n_pending = keep;
+	pthread_mutex_unlock(&m->lock);
+
+	for (i = 0; i < n; i++)
+		medium_tx_info(m, &expired[i], false);
+}
+
+static int
+medium_new_radio(struct uwifi_hwsim *m)
+{
+	struct uwifi_genl_msg *msg;
+	int r = -EINVAL;
+	int i;
+
+	msg = malloc(sizeof(*msg));
+	if (msg == NULL)
+		return -ENOMEM;
+	for (i = 0; i < 10; i++) {
+		uwifi_genl_msg_init(m->genl, msg, HWSIM_CMD_NEW_RADIO, 0);
+		uwifi_genl_put(msg, HWSIM_ATTR_PERM_ADDR, m->mac, 6);
+		uwifi_genl_put_str(msg, HWSIM_ATTR_RADIO_NAME, m->name);
+		uwifi_genl_put_flag(msg, HWSIM_ATTR_DESTROY_RADIO_ON_CLOSE);
+		r = uwifi_genl_request(m->genl, msg, false, NULL, NULL,
+		    HWSIM_ATTR_MAX);
+		if (r != -EINVAL && r != -EEXIST)
+			break;
+		usleep(500 * 1000);
+	}
+	if (r >= 0) {
+		uwifi_genl_msg_init(m->genl, msg, HWSIM_CMD_REGISTER, 0);
+		r = uwifi_genl_request(m->genl, msg, false, NULL, NULL,
+		    HWSIM_ATTR_MAX);
+	}
+	free(msg);
+	return r < 0 ? r : 0;
+}
+
+struct uwifi_hwsim *
+uwifi_hwsim_open(const char *name, char *err, size_t errlen)
+{
+	struct uwifi_hwsim *m;
+
+	m = calloc(1, sizeof(*m));
+	if (m == NULL) {
+		snprintf(err, errlen, "out of memory");
+		return NULL;
+	}
+	pthread_mutex_init(&m->lock, NULL);
+	snprintf(m->name, sizeof(m->name), "%s", name != NULL ? name : "uwifi");
+	hwsim_debug = getenv("UWIFI_HWSIM_DEBUG") != NULL;
+	m->genl = uwifi_genl_open("MAC80211_HWSIM");
+	if (m->genl == NULL) {
+		snprintf(err, errlen, "MAC80211_HWSIM family missing (modprobe mac80211_hwsim)");
+		pthread_mutex_destroy(&m->lock);
+		free(m);
+		return NULL;
+	}
+	return m;
+}
+
+int
+uwifi_hwsim_attach(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
+    const uint8_t mac[6])
+{
+	if (m == NULL || hw == NULL)
+		return -EINVAL;
+	m->hw = hw;
+	if (mac != NULL && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] |
+	    mac[5]) != 0)
+		memcpy(m->mac, mac, 6);
+	return 0;
+}
+
+int
+uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
+    const uint8_t mac[6])
+{
+	int r;
+
+	if (m == NULL || hw == NULL)
+		return -EINVAL;
+	m->hw = hw;
+	memcpy(m->mac, mac, 6);
+	if (m->vif == NULL) {
+		m->vif = lkpi80211_drv_vif_add(hw, NL80211_IFTYPE_STATION,
+		    m->mac);
+		if (m->vif == NULL)
+			return -EIO;
+	}
+	if ((r = medium_new_radio(m)) != 0)
+		return r;
+	m->started = true;
+	fprintf(stdout, "uwifi-hwsim: radio %s mac %02x:%02x:%02x:%02x:%02x:%02x\n",
+	    m->name, m->mac[0], m->mac[1], m->mac[2], m->mac[3], m->mac[4],
+	    m->mac[5]);
+	fflush(stdout);
+	return 0;
+}
+
+int
+uwifi_hwsim_run(struct uwifi_hwsim *m, volatile sig_atomic_t *stop)
+{
+	while (stop == NULL || !*stop) {
+		struct pollfd pfd;
+		int r;
+
+		pfd.fd = uwifi_genl_fd(m->genl);
+		pfd.events = POLLIN;
+		pfd.revents = 0;
+		if (poll(&pfd, 1, 50) > 0 && (pfd.revents & POLLIN)) {
+			r = uwifi_genl_recv(m->genl, medium_hwsim_cb, m,
+			    HWSIM_ATTR_MAX);
+			if (r < 0 && r != -EAGAIN && r != -EINTR)
+				return r;
+		}
+		medium_sweep(m, now_ms());
+	}
+	return 0;
+}
+
+void
+uwifi_hwsim_close(struct uwifi_hwsim *m)
+{
+	if (m == NULL)
+		return;
+	if (m->genl != NULL)
+		uwifi_genl_close(m->genl);
+	pthread_mutex_destroy(&m->lock);
+	free(m);
+}

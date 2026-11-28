@@ -12,5 +12,10 @@ The kernel mac80211 stack and the `mac80211_hwsim` UAPI are GPL-2.0, so this
 directory is GPL-2.0 and is isolated from the BSD product path.  The BSD-only
 build (`make bsd-only`) and the FreeBSD target never read it.
 
-Status: to be implemented after the HAL and POSIX port land.  The Linux radio
-gate in `docs/GATES.md` is its acceptance criterion.
+Status: implemented; bring-up in progress.  On the RK3568 lab kernel the app
+creates the `mac80211_hwsim` radio with the chip MAC, the kernel's `iw scan`
+reaches the medium and the HAL driver TX path (9 probe requests on 2.4 GHz),
+but the driver's TX completion is not observed yet and the RX URBs still time
+out; the scan therefore returns no BSS.  See the private run evidence for the
+current state.  The Linux radio gate in `docs/GATES.md` is the acceptance
+criterion.

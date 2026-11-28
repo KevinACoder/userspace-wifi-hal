@@ -23,11 +23,13 @@ BUILD_DIR	:= build
 HAL_DIR		:= $(BUILD_DIR)/hal
 STACK_OPS_TEST	:= $(HOST_DIR)/test_stack_ops
 HAL_BIN		:= $(HAL_DIR)/uwifi-hald
+HWSIM_BIN	:= $(BUILD_DIR)/hwsim/uwifi-hwsim
 
 LK		:= components/uwifi-hal/linuxkpi
 PORT		:= components/uwifi-hal/port/posix
 RTW		:= components/uwifi-hal/drivers/rtw88
 APPDIR		:= apps/uwifi-hald
+HWSIM_DIR	:= adapters/linux/hwsim
 
 USB_CFLAGS	:= $(shell pkg-config --cflags libusb-1.0 2>/dev/null)
 USB_LIBS	:= $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
@@ -36,7 +38,11 @@ HAL_CPPFLAGS	:= -I$(LK) -I$(LK)/include -I$(LK)/usb -I$(LK)/skbuff \
 		   -I$(PORT)/include -I$(RTW) -I$(APPDIR) $(USB_CFLAGS)
 HAL_CFLAGS	:= -std=gnu11 -O2 -g -include errno.h \
 		   -DLKPI_ABS_PLATFORM_PROVIDED -D_POSIX_C_SOURCE=200809L \
-		   -DCONFIG_RTW88_8821C -DCONFIG_RTW88_USB -DCONFIG_RTW88_CORE
+		   -DCONFIG_RTW88_8821C -DCONFIG_RTW88_USB -DCONFIG_RTW88_CORE \
+		   -DCONFIG_LKPI_SKB_POOL_NUM=256 \
+		   -DCONFIG_LKPI_SKB_DATA_POOL_NUM=128 \
+		   -DCONFIG_LKPI_SKB_HEAP_HDR_MAX=128 \
+		   -DCONFIG_LKPI_SKB_TOMB_MAX=128
 HAL_LIBS	:= $(USB_LIBS) -lpthread -lrt -lm
 
 # Imported LinuxKPI core (the RTOS/CherryUSB backend is not built).
@@ -85,8 +91,17 @@ RTW_SRCS := \
 	$(RTW)/rtw8821c_table.c \
 	$(RTW)/rtw8821cu.c
 
-HAL_SRCS := $(LK_SRCS) $(PORT_SRCS) $(RTW_SRCS) $(APPDIR)/main.c
+HAL_CORE_SRCS := $(LK_SRCS) $(PORT_SRCS) $(RTW_SRCS)
+HAL_SRCS := $(HAL_CORE_SRCS) $(APPDIR)/main.c
 HAL_OBJS := $(patsubst %.c,$(HAL_DIR)/%.o,$(HAL_SRCS))
+
+# Development-only GPL radio bridge: the merged BSD HAL + this adapter.  It is
+# built only by `make linux-hwsim` and never by a product target.
+HWSIM_SRCS := $(HAL_CORE_SRCS) \
+	$(HWSIM_DIR)/main.c \
+	$(HWSIM_DIR)/medium.c \
+	$(HWSIM_DIR)/genl.c
+HWSIM_OBJS := $(patsubst %.c,$(HAL_DIR)/%.o,$(HWSIM_SRCS))
 
 .PHONY: all host hal bsd-only check-license check-public-language clean \
 	linux-aarch64 linux-hwsim freebsd-aarch64
@@ -113,6 +128,12 @@ $(HAL_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(HAL_CPPFLAGS) $(HAL_CFLAGS) -c $< -o $@
 
+# The generic-netlink helper talks to the kernel through the system's
+# linux/netlink.h; it must not see the LinuxKPI's linux/ shadow headers.
+$(HAL_DIR)/$(HWSIM_DIR)/genl.o: $(HWSIM_DIR)/genl.c
+	@mkdir -p $(dir $@)
+	$(CC) -I$(HWSIM_DIR) $(HAL_CFLAGS) -c $< -o $@
+
 bsd-only: host check-license check-public-language
 
 check-license:
@@ -131,9 +152,11 @@ linux-aarch64:
 	@echo "  USB_CFLAGS='...' USB_LIBS='...'   # cross libusb for aarch64" >&2
 	@exit 1
 
-linux-hwsim:
-	@echo "the Linux hwsim adapter lands after the HAL self-test gate; see docs/ARCHITECTURE.md" >&2
-	@exit 1
+linux-hwsim: $(HWSIM_BIN)
+
+$(HWSIM_BIN): $(HWSIM_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ $(HWSIM_OBJS) $(HAL_LIBS)
 
 freebsd-aarch64:
 	@echo "the FreeBSD adapter lands after the Linux radio gate; see docs/ARCHITECTURE.md" >&2

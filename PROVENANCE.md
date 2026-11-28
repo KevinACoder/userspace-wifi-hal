@@ -19,6 +19,7 @@ update re-runs the affected gates.
 | FreeBSD netlink / generic netlink | same FreeBSD pin | BSD-2-Clause | kernel/user frame tunnel |
 | FreeBSD `if_rtwn` | same FreeBSD pin | BSD-2-Clause | attach/scan/transmit template for `if_uwifi`; read as a reference, no code copied |
 | Linux `mac80211_hwsim` | development bench kernel | GPL-2.0 | development-only medium for the Linux adapter; never in a product image |
+| hwsim medium helpers | the GPL-2.0 userspace Wi-Fi reference's hwsim medium (`genl.c`, `genl.h`, the `mac80211_hwsim` UAPI header; Kismet-derived) and the `linuxkpi_80211` bridge seam | GPL-2.0 | generic-netlink client and hwsim UAPI for the development-only Linux adapter; imported only under `adapters/linux/hwsim/`, excluded from every BSD/product build |
 
 ## Read-only references (not imported)
 
