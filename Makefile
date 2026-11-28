@@ -35,7 +35,7 @@ USB_LIBS	:= $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
 HAL_CPPFLAGS	:= -I$(LK) -I$(LK)/include -I$(LK)/usb -I$(LK)/skbuff \
 		   -I$(PORT)/include -I$(RTW) -I$(APPDIR) $(USB_CFLAGS)
 HAL_CFLAGS	:= -std=gnu11 -O2 -g -include errno.h \
-		   -DLKPI_ABS_PLATFORM_PROVIDED -D_GNU_SOURCE \
+		   -DLKPI_ABS_PLATFORM_PROVIDED -D_POSIX_C_SOURCE=200809L \
 		   -DCONFIG_RTW88_8821C -DCONFIG_RTW88_USB -DCONFIG_RTW88_CORE
 HAL_LIBS	:= $(USB_LIBS) -lpthread -lrt -lm
 

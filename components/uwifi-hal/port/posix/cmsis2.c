@@ -7,7 +7,7 @@
  * and a condvar message queue.  No HAL code calls it directly; the imported
  * LinuxKPI core does, which keeps the OS-specific surface in one place.
  */
-#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>

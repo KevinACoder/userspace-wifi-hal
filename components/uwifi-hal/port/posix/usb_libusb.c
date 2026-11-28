@@ -171,8 +171,10 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 	if (ep == NULL)
 		return -LKPI_USB_BE_ERR_INVAL;
 
-	/* Control transfers the engine stages through the sync lane. */
-	if (be->setup != NULL && be->timeout == 0 && be->complete == NULL) {
+	/* Control transfers the engine stages through the sync lane; an async
+	 * control URB is served synchronously here (the driver's control path
+	 * uses usb_control_msg, not this lane). */
+	if (be->setup != NULL && ep->type == USB_ENDPOINT_XFER_CONTROL) {
 		const struct lkpi_usb_setup_packet *s = be->setup;
 
 		rc = libusb_control_transfer(usb->dev.handle,
@@ -277,22 +279,29 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
 	return 0;
 }
 
-static void
-uwifi_libusb_poll(void *ctx)
+/*
+ * The engine's async completions are the "controller interrupt".  A
+ * dedicated event thread is that interrupt: it is cheaper and less timing
+ * dependent than making the engine's drain thread poll the libusb context.
+ */
+static void *
+uwifi_libusb_event_thread(void *arg)
 {
-	struct uwifi_libusb *usb = ctx;
-	struct timeval zero = { 0, 0 };
+	struct uwifi_libusb *usb = arg;
 
-	if (usb != NULL)
-		(void)libusb_handle_events_timeout_completed(usb->dev.libusb,
-		    &zero, NULL);
+	while (!usb->stop) {
+		struct timeval tv = { 0, 200000 };
+
+		(void)libusb_handle_events_timeout(usb->dev.libusb, &tv);
+	}
+	return NULL;
 }
 
 static const struct lkpi_usb_be_ops uwifi_libusb_ops = {
 	.submit_urb = uwifi_libusb_submit_urb,
 	.kill_urb = uwifi_libusb_kill_urb,
 	.control_transfer = uwifi_libusb_control_transfer,
-	.poll = uwifi_libusb_poll,
+	.poll = NULL,	/* the event thread is the completion source */
 };
 
 /* ------------------------------------------------------------------ */
@@ -369,7 +378,7 @@ zerocd_switch(libusb_context *ctx)
 
 		if (libusb_get_active_config_descriptor(
 		    libusb_get_device(h), &cfg) == 0) {
-			uint8_t out_ep = 0;
+			uint8_t out_ep = 0, in_ep = 0;
 			const struct libusb_interface *itf;
 			const struct libusb_interface_descriptor *alt;
 			int e;
@@ -377,26 +386,33 @@ zerocd_switch(libusb_context *ctx)
 			itf = &cfg->interface[0];
 			alt = &itf->altsetting[0];
 			for (e = 0; e < alt->bNumEndpoints; e++) {
-				if ((alt->endpoint[e].bEndpointAddress &
-				    LIBUSB_ENDPOINT_DIR_MASK) ==
-				    LIBUSB_ENDPOINT_OUT &&
-				    (alt->endpoint[e].bmAttributes & 0x03) ==
-				    LIBUSB_TRANSFER_TYPE_BULK) {
-					out_ep = alt->endpoint[e].
-					    bEndpointAddress;
-					break;
-				}
+				uint8_t addr = alt->endpoint[e].
+				    bEndpointAddress;
+				uint8_t type = alt->endpoint[e].
+				    bmAttributes & 0x03;
+
+				if (type != LIBUSB_TRANSFER_TYPE_BULK)
+					continue;
+				if ((addr & LIBUSB_ENDPOINT_DIR_MASK) ==
+				    LIBUSB_ENDPOINT_OUT)
+					out_ep = addr;
+				else
+					in_ep = addr;
 			}
-			if (out_ep != 0) {
+			if (in_ep == 0 && out_ep != 0)
+				in_ep = out_ep | LIBUSB_ENDPOINT_IN;
+			if (out_ep != 0 && in_ep != 0) {
 				int actual = 0;
 
+				/* The status stage is not optional: the
+				 * device does not flip until the 13-byte CSW
+				 * has been consumed. */
 				rc = libusb_bulk_transfer(h, out_ep,
 				    (unsigned char *)cbw, sizeof(cbw),
 				    &actual, 1000);
 				if (rc == 0 && actual == (int)sizeof(cbw)) {
-					(void)libusb_bulk_transfer(h, out_ep |
-					    LIBUSB_ENDPOINT_IN, csw,
-					    sizeof(csw), &actual, 1000);
+					(void)libusb_bulk_transfer(h, in_ep,
+					    csw, sizeof(csw), &actual, 1000);
 					sent = 1;
 				}
 			}
@@ -453,6 +469,7 @@ build_kernel_device(struct uwifi_libusb *usb, libusb_device *ldev)
 		const struct libusb_interface_descriptor *a =
 		    &candidate->altsetting[0];
 		int bulk_in = 0, bulk_out = 0;
+		int preferred = (a->bInterfaceNumber == 2);
 
 		for (e = 0; e < a->bNumEndpoints; e++) {
 			if ((a->endpoint[e].bmAttributes & 0x03) !=
@@ -460,15 +477,18 @@ build_kernel_device(struct uwifi_libusb *usb, libusb_device *ldev)
 				continue;
 			if (a->endpoint[e].bEndpointAddress &
 			    LIBUSB_ENDPOINT_IN)
-				bulk_in = 1;
+				bulk_in++;
 			else
-				bulk_out = 1;
+				bulk_out++;
 		}
 		if (bulk_in && bulk_out) {
-			itf = candidate;
-			alt = a;
-			found = 1;
-			break;
+			if (!found || preferred) {
+				itf = candidate;
+				alt = a;
+				found = 1;
+			}
+			if (preferred)
+				break;
 		}
 	}
 	if (!found) {
@@ -559,6 +579,19 @@ build_kernel_device(struct uwifi_libusb *usb, libusb_device *ldev)
 	usb->dev.vid = dd.idVendor;
 	usb->dev.pid = dd.idProduct;
 
+	{
+		int k;
+
+		fprintf(stderr, "usb: interface %u alt %u endpoints %u:",
+		    alt->bInterfaceNumber, alt->bAlternateSetting,
+		    alt->bNumEndpoints);
+		for (k = 0; k < alt->bNumEndpoints; k++)
+			fprintf(stderr, " 0x%02x/%u",
+			    alt->endpoint[k].bEndpointAddress,
+			    alt->endpoint[k].bmAttributes & 0x03);
+		fprintf(stderr, "\n");
+	}
+
 	libusb_free_config_descriptor(cfg);
 	return 0;
 }
@@ -574,6 +607,7 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	libusb_device *ldev = NULL;
 	libusb_device_handle *handle = NULL;
 	int rc;
+	int i;
 
 	usb = calloc(1, sizeof(*usb));
 	if (usb == NULL) {
@@ -597,8 +631,13 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 			free(usb);
 			return NULL;
 		}
-		if (libusb_find(usb->dev.libusb, UWIFI_WIFI_VID, pid,
-		    &ldev) != 0) {
+		for (i = 0; i < 20; i++) {
+			if (libusb_find(usb->dev.libusb, UWIFI_WIFI_VID, pid,
+			    &ldev) == 0)
+				break;
+			usleep(150 * 1000);
+		}
+		if (ldev == NULL) {
 			snprintf(err, errlen,
 			    "device did not re-enumerate as %04x:%04x",
 			    vid, pid);
@@ -639,6 +678,17 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	}
 
 	lkpi_usb_be_register(&uwifi_libusb_ops, usb);
+	usb->stop = 0;
+	if (pthread_create(&usb->event_thread, NULL,
+	    uwifi_libusb_event_thread, usb) != 0) {
+		snprintf(err, errlen, "cannot start libusb event thread");
+		libusb_release_interface(handle, usb->dev.interface);
+		libusb_close(handle);
+		libusb_exit(usb->dev.libusb);
+		free(usb);
+		return NULL;
+	}
+	usb->event_thread_started = 1;
 	g_uwifi_usb = usb;
 	return usb;
 }
@@ -654,6 +704,11 @@ uwifi_libusb_close(struct uwifi_libusb *usb)
 {
 	if (usb == NULL)
 		return;
+	if (usb->event_thread_started) {
+		usb->stop = 1;
+		pthread_join(usb->event_thread, NULL);
+		usb->event_thread_started = 0;
+	}
 	if (usb->dev.handle != NULL) {
 		libusb_release_interface(usb->dev.handle, usb->dev.interface);
 		libusb_close(usb->dev.handle);

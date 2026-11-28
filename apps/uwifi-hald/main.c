@@ -255,8 +255,12 @@ self_test(const char *fw_dir)
 		return 1;
 	}
 	printf("self-test: HAL ready\n");
-	uwifi_libusb_close(usb);
-	return 0;
+	fflush(NULL);
+	/* The imported driver's workqueues/watchdog are still live and touch
+	 * the chip; a graceful close races them.  For the self-test the
+	 * process is the unit of teardown: exit now, let the kernel reclaim
+	 * the interface, and leave a clean path for the next repetition. */
+	_exit(0);
 }
 
 static void
