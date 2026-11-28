@@ -3,6 +3,7 @@
  * uwifi-hald -- HAL + adapter daemon.
  *
  * Bring-up modes:
+ *   --daemon      the FreeBSD product mode: run the net80211 bridge loop
  *   --self-test   open the chip, download firmware, read the efuse MAC and
  *                 report a ready HAL.  No wireless stack is involved.
  *   --help
@@ -55,6 +56,8 @@ uwifi_sleep_ms(unsigned int ms)
 	ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
 	(void)nanosleep(&ts, NULL);
 }
+
+int uwifi_daemon_run(const char *fw_dir);
 
 static void
 log_sink(ulog_level_t level, const char *line)
@@ -287,11 +290,14 @@ main(int argc, char **argv)
 {
 	const char *fw_dir = "firmware";
 	int self_test_flag = 0;
+	int daemon_flag = 0;
 	int i;
 
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--self-test") == 0)
 			self_test_flag = 1;
+		else if (strcmp(argv[i], "--daemon") == 0)
+			daemon_flag = 1;
 		else if (strcmp(argv[i], "--fw-dir") == 0 && i + 1 < argc)
 			fw_dir = argv[++i];
 		else if (strcmp(argv[i], "--help") == 0) {
@@ -303,13 +309,17 @@ main(int argc, char **argv)
 			return 2;
 		}
 	}
-	if (!self_test_flag) {
+	if (!self_test_flag && !daemon_flag) {
 		usage(argv[0]);
 		return 2;
 	}
 
 	lkpi_core_init();
 	lkpi_log_sink_register(log_sink);
+	if (daemon_flag) {
+		fflush(NULL);
+		_exit(uwifi_daemon_run(fw_dir) == 0 ? 0 : 1);
+	}
 	{
 		int rc = self_test(fw_dir);
 

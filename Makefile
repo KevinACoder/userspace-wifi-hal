@@ -113,9 +113,11 @@ HWSIM_SRCS := $(HAL_CORE_SRCS) \
 	$(HWSIM_DIR)/genl.c
 HWSIM_OBJS := $(patsubst %.c,$(HAL_DIR)/%.o,$(HWSIM_SRCS))
 
-FREEBSD_SRCS := $(HAL_CORE_SRCS) $(APPDIR)/main.c
+FREEBSD_SRCS := $(HAL_CORE_SRCS) $(APPDIR)/main.c $(APPDIR)/daemon.c \
+	adapters/freebsd/genl/uwifi_genl_client.c \
+	adapters/freebsd/genl/uwifi_genl_bridge.c
 FREEBSD_OBJS := $(patsubst %.c,$(FREEBSD_DIR)/%.o,$(FREEBSD_SRCS))
-FREEBSD_CPPFLAGS := -I$(FREEBSD_SHIM) $(HAL_CPPFLAGS)
+FREEBSD_CPPFLAGS := -I$(FREEBSD_SHIM) -Iadapters/freebsd/genl $(HAL_CPPFLAGS)
 FREEBSD_CFLAGS := $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 		  -fuse-ld=lld -B$(FREEBSD_LLVM) -static -pthread \
 		  -include stdlib.h -include string.h -include stdio.h \
