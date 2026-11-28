@@ -26,6 +26,7 @@
 #include <linux/usb.h>
 
 #include "lkpi_usb_backend.h"
+#include "linuxkpi_usb.h"
 
 /* ------------------------------------------------------------------ */
 /* objects handed to the engine                                        */
@@ -180,8 +181,16 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 		rc = libusb_control_transfer(usb->dev.handle,
 		    s->bmRequestType, s->bRequest, s->wValue, s->wIndex,
 		    be->transfer_buffer, s->wLength, 5000);
-		be->actual_length = rc > 0 ? (size_t)rc : 0;
+		be->actual_length = rc > 0 ? (u32)rc : 0;
 		be->errorcode = rc >= 0 ? 0 : map_libusb_error(rc);
+		if (be->complete != NULL) {
+			/* async control URB (the driver's usb_control_msg wait):
+			 * the result is delivered through the engine's completion
+			 * instead of the submit return */
+			be->complete(be->arg,
+			    rc > 0 ? rc : 0);
+			return 0;
+		}
 		return rc >= 0 ? 0 : be->errorcode;
 	}
 
@@ -678,6 +687,10 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	}
 
 	lkpi_usb_be_register(&uwifi_libusb_ops, usb);
+	/* The POSIX backend completes asynchronously; the engine's default is
+	 * the RTOS blocking lane, which never runs the driver's URB callbacks
+	 * (no TX status, RX URBs time out).  Flip it before the probe. */
+	lkpi_usb_force_sync_set(false);
 	usb->stop = 0;
 	if (pthread_create(&usb->event_thread, NULL,
 	    uwifi_libusb_event_thread, usb) != 0) {
