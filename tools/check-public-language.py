@@ -19,6 +19,13 @@ HERE = Path(__file__).resolve()
 REPO = HERE.parents[1]
 
 SKIP_DIRS = {"build", "work", ".git", "__pycache__", ".pytest_cache"}
+
+# Imported upstream code is not part of the public prose review; its SPDX and
+# provenance are checked by tools/check-license.sh and PROVENANCE.md.
+IMPORTED_DIRS = (
+    REPO / "components/uwifi-hal/drivers",
+    REPO / "components/uwifi-hal/linuxkpi",
+)
 SKIP_SUFFIXES = {
     ".o", ".a", ".so", ".d", ".bin", ".img", ".mfs", ".dtb", ".ufs",
     ".png", ".jpg", ".jpeg", ".webp", ".pdf", ".gz", ".xz", ".zst",
@@ -60,6 +67,8 @@ ALLOW_LINE = (
 
 def wanted(path: Path) -> bool:
     if any(part in SKIP_DIRS for part in path.parts):
+        return False
+    if any(path.is_relative_to(d) for d in IMPORTED_DIRS):
         return False
     if path == HERE:
         return False

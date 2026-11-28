@@ -1,0 +1,5 @@
+Source: Linux kernel drivers/net/wireless/realtek/rtw88
+Tree:   https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git
+Commit: b98a1dfd4661670b9e16d9c74da43e0389ef7e62 (v7.3-rc2)
+License: GPL-2.0 OR BSD-3-Clause (per-file SPDX); this project uses BSD-3-Clause
+Imported: verbatim (all .c/.h); no semantic changes

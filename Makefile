@@ -3,22 +3,92 @@
 # userspace-wifi-hal top-level build.
 #
 #   make host              host contract tests (no hardware)
+#   make hal               HAL + self-test daemon for the host (libusb)
 #   make bsd-only          host tests + licence and public-language gates
 #   make check-license     licence firewall (GPL only in adapters/linux)
 #   make check-public-language  internal-code / private-path gate
-#   make linux-aarch64     HAL + POSIX port for Linux aarch64 (needs sources)
+#   make linux-aarch64     HAL for Linux aarch64 (needs a cross libusb)
 #   make linux-hwsim       Linux development build including the hwsim adapter
 #   make freebsd-aarch64   static FreeBSD build (no hwsim, no GPL)
 #
 # Build outputs go to build/ and are not committed.
 
 CC		?= cc
+CROSS_COMPILE	?=
 CFLAGS		?= -std=c11 -O2 -g -Wall -Wextra -Werror
 CPPFLAGS	?= -Icomponents/uwifi-port/include
-HOST_DIR	:= build/host
-STACK_OPS_TEST	:= $(HOST_DIR)/test_stack_ops
 
-.PHONY: all host bsd-only check-license check-public-language clean \
+HOST_DIR	:= build/host
+BUILD_DIR	:= build
+HAL_DIR		:= $(BUILD_DIR)/hal
+STACK_OPS_TEST	:= $(HOST_DIR)/test_stack_ops
+HAL_BIN		:= $(HAL_DIR)/uwifi-hald
+
+LK		:= components/uwifi-hal/linuxkpi
+PORT		:= components/uwifi-hal/port/posix
+RTW		:= components/uwifi-hal/drivers/rtw88
+APPDIR		:= apps/uwifi-hald
+
+USB_CFLAGS	:= $(shell pkg-config --cflags libusb-1.0 2>/dev/null)
+USB_LIBS	:= $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
+
+HAL_CPPFLAGS	:= -I$(LK) -I$(LK)/include -I$(LK)/usb -I$(LK)/skbuff \
+		   -I$(PORT)/include -I$(RTW) -I$(APPDIR) $(USB_CFLAGS)
+HAL_CFLAGS	:= -std=gnu11 -O2 -g -include errno.h \
+		   -DLKPI_ABS_PLATFORM_PROVIDED -D_GNU_SOURCE \
+		   -DCONFIG_RTW88_8821C -DCONFIG_RTW88_USB -DCONFIG_RTW88_CORE
+HAL_LIBS	:= $(USB_LIBS) -lpthread -lrt -lm
+
+# Imported LinuxKPI core (the RTOS/CherryUSB backend is not built).
+LK_SRCS := \
+	$(LK)/linuxkpi_core.c \
+	$(LK)/linuxkpi_osdep.c \
+	$(LK)/linuxkpi_compat.c \
+	$(LK)/linuxkpi_80211.c \
+	$(LK)/linuxkpi_80211_helpers.c \
+	$(LK)/linuxkpi_cfg80211.c \
+	$(LK)/linuxkpi_netdev.c \
+	$(LK)/linuxkpi_txq.c \
+	$(LK)/linuxkpi_wiphy_work.c \
+	$(LK)/linuxkpi_platform_target.c \
+	$(LK)/fw_registry.c \
+	$(LK)/skbuff/skbuff_pool.c \
+	$(LK)/usb/linuxkpi_usb.c
+
+PORT_SRCS := \
+	$(PORT)/cmsis2.c \
+	$(PORT)/random.c \
+	$(PORT)/usb_libusb.c
+
+# The 8821CU/USB subset of the imported driver.  The other chip backends are
+# imported but not built; the core files they need are linked only through the
+# chip table of the 8821C build.
+RTW_SRCS := \
+	$(RTW)/main.c \
+	$(RTW)/mac80211.c \
+	$(RTW)/util.c \
+	$(RTW)/debug.c \
+	$(RTW)/tx.c \
+	$(RTW)/rx.c \
+	$(RTW)/mac.c \
+	$(RTW)/phy.c \
+	$(RTW)/coex.c \
+	$(RTW)/efuse.c \
+	$(RTW)/fw.c \
+	$(RTW)/ps.c \
+	$(RTW)/sec.c \
+	$(RTW)/bf.c \
+	$(RTW)/sar.c \
+	$(RTW)/regd.c \
+	$(RTW)/usb.c \
+	$(RTW)/rtw8821c.c \
+	$(RTW)/rtw8821c_table.c \
+	$(RTW)/rtw8821cu.c
+
+HAL_SRCS := $(LK_SRCS) $(PORT_SRCS) $(RTW_SRCS) $(APPDIR)/main.c
+HAL_OBJS := $(patsubst %.c,$(HAL_DIR)/%.o,$(HAL_SRCS))
+
+.PHONY: all host hal bsd-only check-license check-public-language clean \
 	linux-aarch64 linux-hwsim freebsd-aarch64
 
 all: host
@@ -33,6 +103,16 @@ $(STACK_OPS_TEST): tests/host/stack_ops/test_stack_ops.c \
 	@mkdir -p $(HOST_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $<
 
+hal: $(HAL_BIN)
+
+$(HAL_BIN): $(HAL_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ $(HAL_OBJS) $(HAL_LIBS)
+
+$(HAL_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(HAL_CPPFLAGS) $(HAL_CFLAGS) -c $< -o $@
+
 bsd-only: host check-license check-public-language
 
 check-license:
@@ -44,14 +124,17 @@ check-public-language:
 clean:
 	rm -rf build
 
+# Cross targets: the same sources with a cross compiler.  A cross libusb is
+# supplied by the caller (CROSS_SYSROOT + pkg-config, or USB_CFLAGS/USB_LIBS).
 linux-aarch64:
-	@echo "HAL sources are imported in the next phase; see docs/ARCHITECTURE.md" >&2
+	@echo "use: make hal CC=$(CROSS_COMPILE)gcc \\" >&2
+	@echo "  USB_CFLAGS='...' USB_LIBS='...'   # cross libusb for aarch64" >&2
 	@exit 1
 
 linux-hwsim:
-	@echo "HAL sources are imported in the next phase; see docs/ARCHITECTURE.md" >&2
+	@echo "the Linux hwsim adapter lands after the HAL self-test gate; see docs/ARCHITECTURE.md" >&2
 	@exit 1
 
 freebsd-aarch64:
-	@echo "FreeBSD adapter lands after the Linux radio gate; see docs/ARCHITECTURE.md" >&2
+	@echo "the FreeBSD adapter lands after the Linux radio gate; see docs/ARCHITECTURE.md" >&2
 	@exit 1
