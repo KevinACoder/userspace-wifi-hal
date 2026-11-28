@@ -181,11 +181,45 @@ static const struct lkpi80211_bridge_ops uwifi_bridge_ops = {
 	.scan_complete = bridge_scan_complete,
 };
 
+/*
+ * Decode the CCMP header of an outbound data frame.  The CCMP header follows
+ * the 802.11 MAC header (24 bytes, +2 for QoS, +6 when address4 is present);
+ * its fourth byte carries the Key ID in bits 6-7 (0 = pairwise key, 1-3 =
+ * group key) while the 6-byte packet number spans bytes 0,1,4,5,6,7.  A
+ * nonzero Key ID on a unicast frame means net80211 fell back to the group
+ * key, which the AP cannot use to decrypt that frame.
+ */
+static void
+bridge_tx_ccmp(const uint8_t *frame, size_t len, int *keyid, uint64_t *pn)
+{
+	size_t hdrlen = 24;
+
+	*keyid = -1;
+	*pn = 0;
+	if ((frame[1] & 0x40) == 0)	/* Protected bit clear */
+		return;
+	if ((frame[0] & 0x80) != 0 && (frame[0] & 0x08) != 0)	/* QoS data */
+		hdrlen += 2;
+	if ((frame[1] & 0x03) == 0x03)	/* ToDS and FromDS: address4 */
+		hdrlen += 6;
+	if (len < hdrlen + 8)
+		return;
+	*keyid = (frame[hdrlen + 3] >> 6) & 0x3;
+	*pn = ((uint64_t)frame[hdrlen + 0] << 0) |
+	      ((uint64_t)frame[hdrlen + 1] << 8) |
+	      ((uint64_t)frame[hdrlen + 4] << 16) |
+	      ((uint64_t)frame[hdrlen + 5] << 24) |
+	      ((uint64_t)frame[hdrlen + 6] << 32) |
+	      ((uint64_t)frame[hdrlen + 7] << 40);
+}
+
 static void
 bridge_tx(struct uwifi_genl_event *ev)
 {
 	struct sk_buff *skb;
 	struct ieee80211_tx_info *info;
+	int ccmp_keyid = -1;
+	uint64_t ccmp_pn = 0;
 
 	if (ev->frame == NULL || ev->frame_len < 24)
 		return;
@@ -207,10 +241,13 @@ bridge_tx(struct uwifi_genl_event *ev)
 	info->control.rates[0].idx = 0;	/* 1 Mbit/s basic rate */
 	info->control.rates[0].count = 1;
 	info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
-	if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+	if (getenv("UWIFI_BRIDGE_DEBUG") != NULL) {
+		bridge_tx_ccmp(ev->frame, ev->frame_len, &ccmp_keyid,
+		    &ccmp_pn);
 		fprintf(stderr,
 		    "bridge: TX len=%u cookie=%llu flags=0x%x rate=%u/%u"
-		    " sta=%p vif=%p hwkey=%p ftype=0x%02x fc0=0x%02x fc1=0x%02x\n",
+		    " sta=%p vif=%p hwkey=%p ftype=0x%02x fc0=0x%02x fc1=0x%02x"
+		    " ccmp_keyid=%d ccmp_pn=%012llx\n",
 		    (unsigned)ev->frame_len, (unsigned long long)ev->cookie,
 		    (unsigned)info->flags,
 		    (unsigned)info->control.rates[0].idx,
@@ -218,7 +255,9 @@ bridge_tx(struct uwifi_genl_event *ev)
 		    (void *)g_bridge.sta, (void *)g_bridge.vif,
 		    (void *)info->control.hw_key,
 		    (unsigned)(skb->data[0] & 0x0c),
-		    (unsigned)skb->data[0], (unsigned)skb->data[1]);
+		    (unsigned)skb->data[0], (unsigned)skb->data[1],
+		    ccmp_keyid, (unsigned long long)ccmp_pn);
+	}
 	txmap_add(skb, ev->cookie);
 	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif, g_bridge.sta, skb);
 }

@@ -26,6 +26,7 @@
 #include <sys/mutex.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/taskqueue.h>
 
@@ -61,6 +62,19 @@ struct uwifi_rx {
 	STAILQ_ENTRY(uwifi_rx)	next;
 };
 
+/*
+ * A TX completion from the daemon.  The generic-netlink command handler
+ * runs on the netlink taskqueue, which is not the context the rest of
+ * net80211 runs in; hand the completion to the net80211 taskqueue
+ * (ic_tq) so it serialises with the state machine, scan and RX input.
+ */
+struct uwifi_txdone {
+	uint64_t		cookie;
+	int			acked;
+	int			rc;
+	STAILQ_ENTRY(uwifi_txdone) next;
+};
+
 struct uwifi_softc {
 	struct ieee80211com	ic;
 	struct mtx		sc_mtx;
@@ -76,9 +90,21 @@ struct uwifi_softc {
 	int			ntx;
 	STAILQ_HEAD(, uwifi_rx)	rxq;
 	struct task		rx_task;
+	STAILQ_HEAD(, uwifi_txdone) txdoneq;
+	struct task		txdone_task;
 };
 
 static struct uwifi_softc uwifi_sc;
+
+/*
+ * hw.uwifi.debug: 0 = silent, 1 = data frames (length/frame-control/key
+ * state/channel), 2 = also auth/assoc management frames.  Used by the board
+ * bring-up to see exactly what net80211 hands the radio.
+ */
+static int uwifi_debug;
+SYSCTL_NODE(_hw, OID_AUTO, uwifi, CTLFLAG_RW, 0, "if_uwifi bridge");
+SYSCTL_INT(_hw_uwifi, OID_AUTO, debug, CTLFLAG_RWTUN, &uwifi_debug, 0,
+    "if_uwifi TX trace level (0=off)");
 
 static void uwifi_parent(struct ieee80211com *);
 static int uwifi_wme_update(struct ieee80211com *);
@@ -91,6 +117,9 @@ static void uwifi_scan_start(struct ieee80211com *);
 static void uwifi_scan_end(struct ieee80211com *);
 static void uwifi_set_channel(struct ieee80211com *);
 static void uwifi_rx_task(void *, int);
+static void uwifi_txdone_task(void *, int);
+static void uwifi_tx_trace(struct uwifi_softc *, struct ieee80211_node *,
+    struct mbuf *, int);
 static struct ieee80211vap *uwifi_vap_create(struct ieee80211com *,
     const char[IFNAMSIZ], int, enum ieee80211_opmode, int,
     const uint8_t[IEEE80211_ADDR_LEN], const uint8_t[IEEE80211_ADDR_LEN]);
@@ -249,6 +278,55 @@ uwifi_evt_sta(struct uwifi_softc *sc, uint8_t cmd, struct ieee80211_node *ni)
 /* transmit                                                            */
 /* ------------------------------------------------------------------ */
 
+static void
+uwifi_tx_trace(struct uwifi_softc *sc, struct ieee80211_node *ni,
+    struct mbuf *m, int raw)
+{
+	const uint8_t *p;
+	struct ieee80211vap *vap;
+	uint8_t fc0, fc1, stype;
+	uint32_t freq = 0;
+	int keydef = -1, keyix = -1, deftxkey = -1;
+
+	if (uwifi_debug == 0 || m->m_pkthdr.len < 24)
+		return;
+	p = mtod(m, const uint8_t *);
+	fc0 = p[0];
+	fc1 = p[1];
+	if (sc->ic.ic_curchan != NULL)
+		freq = sc->ic.ic_curchan->ic_freq;
+	if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_DATA) {
+		if (uwifi_debug < 1)
+			return;
+		vap = (ni != NULL) ? ni->ni_vap : NULL;
+		if (ni != NULL) {
+			keydef = !IEEE80211_KEY_UNDEFINED(&ni->ni_ucastkey);
+			keyix = ni->ni_ucastkey.wk_keyix;
+		}
+		if (vap != NULL)
+			deftxkey = vap->iv_def_txkey;
+		printf("uwifi: tx data len=%d fc1=0x%02x prot=%d "
+		    "ucastkey=%d keyix=%d deftxkey=%d freq=%u ni=%p "
+		    "bssid=%s raw=%d\n",
+		    m->m_pkthdr.len, fc1, (fc1 & IEEE80211_FC1_PROTECTED) != 0,
+		    keydef, keyix, deftxkey, freq, (void *)ni,
+		    ni != NULL ? ether_sprintf(ni->ni_bssid) : "-", raw);
+		return;
+	}
+	if (uwifi_debug < 2 ||
+	    (fc0 & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_MGT)
+		return;
+	stype = fc0 & IEEE80211_FC0_SUBTYPE_MASK;
+	if (stype != IEEE80211_FC0_SUBTYPE_AUTH &&
+	    stype != IEEE80211_FC0_SUBTYPE_ASSOC_REQ &&
+	    stype != IEEE80211_FC0_SUBTYPE_REASSOC_REQ &&
+	    stype != IEEE80211_FC0_SUBTYPE_DEAUTH &&
+	    stype != IEEE80211_FC0_SUBTYPE_DISASSOC)
+		return;
+	printf("uwifi: tx mgmt stype=0x%02x len=%d freq=%u ni=%p raw=%d\n",
+	    stype, m->m_pkthdr.len, freq, (void *)ni, raw);
+}
+
 static int
 uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
     struct mbuf *m, int raw)
@@ -260,6 +338,7 @@ uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
 
 	if (m->m_pkthdr.len < 24 || m->m_pkthdr.len > UWIFI_FRAME_MAX)
 		return (EMSGSIZE);
+	uwifi_tx_trace(sc, ni, m, raw);
 	mtx_lock(&sc->sc_mtx);
 	if (sc->ntx >= UWIFI_TXQ_MAX) {
 		mtx_unlock(&sc->sc_mtx);
@@ -301,10 +380,33 @@ uwifi_transmit(struct ieee80211com *ic, struct mbuf *m)
 {
 	struct uwifi_softc *sc = ic->ic_softc;
 	struct ieee80211_node *ni;
+	struct ieee80211_frame *wh;
+	struct ieee80211_key *k;
 	int error;
 
 	ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
 	m->m_pkthdr.rcvif = NULL;
+	/*
+	 * net80211 sets IEEE80211_FC1_PROTECTED in ieee80211_output() but the
+	 * actual privacy encapsulation (CCMP header, PN, MIC and the software
+	 * encryption) is the driver's job in this net80211 API: the frame
+	 * handed to ic_transmit is still plaintext.  if_uwifi never called
+	 * this, so the AP saw a "protected" frame carrying a plaintext
+	 * LLC/IP payload, dropped it after the CCMP check, and every data
+	 * frame (DHCP DISCOVER included) silently vanished - while management
+	 * and EAPOL frames, which are never protected, worked.
+	 * rtwn(4)/if_rtwn_tx.c has the same pattern.
+	 */
+	wh = mtod(m, struct ieee80211_frame *);
+	if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0) {
+		k = ni != NULL ? ieee80211_crypto_encap(ni, m) : NULL;
+		if (k == NULL) {
+			if (ni != NULL)
+				ieee80211_free_node(ni);
+			m_freem(m);
+			return (ENOBUFS);
+		}
+	}
 	error = uwifi_tx_start(sc, ni, m, 0);
 	if (error != 0) {
 		if (ni != NULL)
@@ -319,14 +421,27 @@ uwifi_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
     const struct ieee80211_bpf_params *params)
 {
 	struct uwifi_softc *sc;
+	struct ieee80211_key *k;
 	int error;
 
-	(void)params;
 	if (ni == NULL) {
 		m_freem(m);
 		return (EINVAL);
 	}
 	sc = ni->ni_ic->ic_softc;
+	/*
+	 * Same driver-side privacy encapsulation as uwifi_transmit(), for the
+	 * raw path: net80211 asks for it through IEEE80211_BPF_CRYPTO (the
+	 * same check if_rtwn_tx.c makes).
+	 */
+	if (params != NULL && (params->ibp_flags & IEEE80211_BPF_CRYPTO) != 0) {
+		k = ieee80211_crypto_encap(ni, m);
+		if (k == NULL) {
+			ieee80211_free_node(ni);
+			m_freem(m);
+			return (ENOBUFS);
+		}
+	}
 	error = uwifi_tx_start(sc, ni, m, 1);
 	if (error != 0) {
 		ieee80211_free_node(ni);
@@ -359,6 +474,53 @@ uwifi_tx_complete(struct uwifi_softc *sc, uint64_t cookie, int acked, int rc)
 	(void)acked;
 	ieee80211_tx_complete(tx->ni, tx->m, rc > 0 ? rc : 0);
 	free(tx, M_TEMP);
+}
+
+/*
+ * Queue a TX completion for the net80211 taskqueue.  The generic-netlink
+ * command handler is the wrong context for ieee80211_tx_complete(): it is
+ * not serialised with the state machine, scan or input.  Allocation is
+ * M_NOWAIT (netlink context); on the unlikely failure complete inline, which
+ * is no worse than the previous behaviour.
+ */
+static void
+uwifi_txdone_enqueue(struct uwifi_softc *sc, uint64_t cookie, int acked,
+    int rc)
+{
+	struct uwifi_txdone *td;
+
+	td = malloc(sizeof(*td), M_TEMP, M_NOWAIT);
+	if (td == NULL) {
+		uwifi_tx_complete(sc, cookie, acked, rc);
+		return;
+	}
+	td->cookie = cookie;
+	td->acked = acked;
+	td->rc = rc;
+	mtx_lock(&sc->sc_mtx);
+	STAILQ_INSERT_TAIL(&sc->txdoneq, td, next);
+	mtx_unlock(&sc->sc_mtx);
+	ieee80211_runtask(&sc->ic, &sc->txdone_task);
+}
+
+static void
+uwifi_txdone_task(void *arg, int pending)
+{
+	struct uwifi_softc *sc = arg;
+	struct uwifi_txdone *td;
+
+	(void)pending;
+	for (;;) {
+		mtx_lock(&sc->sc_mtx);
+		td = STAILQ_FIRST(&sc->txdoneq);
+		if (td != NULL)
+			STAILQ_REMOVE_HEAD(&sc->txdoneq, next);
+		mtx_unlock(&sc->sc_mtx);
+		if (td == NULL)
+			break;
+		uwifi_tx_complete(sc, td->cookie, td->acked, td->rc);
+		free(td, M_TEMP);
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -699,7 +861,7 @@ uwifi_genl_tx_done(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	a = uwifi_attr_find(hdr, UWIFI_ATTR_RC);
 	if (a != NULL && NLA_DATA_LEN(a) >= 1)
 		rc = *(int8_t *)NLA_DATA(a);
-	uwifi_tx_complete(sc, cookie, acked, rc);
+	uwifi_txdone_enqueue(sc, cookie, acked, rc);
 	return (0);
 }
 
@@ -767,7 +929,9 @@ uwifi_attach(void)
 	mtx_init(&sc->sc_mtx, "uwifi", MTX_NETWORK_LOCK, MTX_DEF);
 	TAILQ_INIT(&sc->txq);
 	STAILQ_INIT(&sc->rxq);
+	STAILQ_INIT(&sc->txdoneq);
 	TASK_INIT(&sc->rx_task, 0, uwifi_rx_task, sc);
+	TASK_INIT(&sc->txdone_task, 0, uwifi_txdone_task, sc);
 
 	error = uwifi_genl_register(sc);
 	if (error != 0) {
@@ -813,8 +977,10 @@ uwifi_detach(void)
 	struct uwifi_softc *sc = &uwifi_sc;
 	struct uwifi_tx *tx;
 	struct uwifi_rx *rx;
+	struct uwifi_txdone *td;
 
 	ieee80211_draintask(&sc->ic, &sc->rx_task);
+	ieee80211_draintask(&sc->ic, &sc->txdone_task);
 	ieee80211_ifdetach(&sc->ic);
 	mtx_lock(&sc->sc_mtx);
 	while ((tx = TAILQ_FIRST(&sc->txq)) != NULL) {
@@ -827,6 +993,10 @@ uwifi_detach(void)
 		STAILQ_REMOVE_HEAD(&sc->rxq, next);
 		m_freem(rx->m);
 		free(rx, M_TEMP);
+	}
+	while ((td = STAILQ_FIRST(&sc->txdoneq)) != NULL) {
+		STAILQ_REMOVE_HEAD(&sc->txdoneq, next);
+		free(td, M_TEMP);
 	}
 	mtx_unlock(&sc->sc_mtx);
 	uwifi_genl_unregister(sc);
