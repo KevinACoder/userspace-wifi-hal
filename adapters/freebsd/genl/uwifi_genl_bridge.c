@@ -208,8 +208,17 @@ bridge_tx(struct uwifi_genl_event *ev)
 	info->control.rates[0].count = 1;
 	info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
 	if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
-		fprintf(stderr, "bridge: TX len=%u cookie=%llu\n",
-		    (unsigned)ev->frame_len, (unsigned long long)ev->cookie);
+		fprintf(stderr,
+		    "bridge: TX len=%u cookie=%llu flags=0x%x rate=%u/%u"
+		    " sta=%p vif=%p hwkey=%p ftype=0x%02x fc0=0x%02x fc1=0x%02x\n",
+		    (unsigned)ev->frame_len, (unsigned long long)ev->cookie,
+		    (unsigned)info->flags,
+		    (unsigned)info->control.rates[0].idx,
+		    (unsigned)info->control.rates[0].count,
+		    (void *)g_bridge.sta, (void *)g_bridge.vif,
+		    (void *)info->control.hw_key,
+		    (unsigned)(skb->data[0] & 0x0c),
+		    (unsigned)skb->data[0], (unsigned)skb->data[1]);
 	txmap_add(skb, ev->cookie);
 	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif, g_bridge.sta, skb);
 }
