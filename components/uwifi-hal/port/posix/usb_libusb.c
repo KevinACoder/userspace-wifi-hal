@@ -90,6 +90,19 @@ struct uwifi_libusb {
 	int			event_thread_started;
 	volatile int		stop;
 	int			debug;
+	/* Bring-up diagnostics: submit/completion/event-loop counters.  They
+	 * are printed only when a synchronous transfer times out, which is
+	 * the failure shape behind the -110 register-read reports. */
+	uint64_t		stat_submits;
+	uint64_t		stat_done;
+	uint64_t		stat_timeout;
+	uint64_t		stat_cancelled;
+	uint64_t		last_done_us;
+	uint64_t		evt_loops;
+	uint64_t		evt_errors;
+	uint64_t		last_loop_us;
+	int			last_evt_rc;
+	int			last_evt_errno;
 };
 
 static struct uwifi_libusb *g_uwifi_usb;
@@ -168,6 +181,10 @@ xfer_complete(struct libusb_transfer *xfer)
 	struct lkpi_usb_be_urb *be = x->be;
 	int nbytes = (int)xfer->actual_length;
 
+	if (g_uwifi_usb != NULL) {
+		g_uwifi_usb->stat_done++;
+		g_uwifi_usb->last_done_us = now_us();
+	}
 	if (be != NULL) {
 		be->actual_length = xfer->actual_length;
 		be->errorcode = map_transfer_status(xfer->status);
@@ -204,12 +221,52 @@ sync_xfer_complete(struct libusb_transfer *xfer)
 {
 	struct uwifi_sync_wait *w = xfer->user_data;
 
+	if (g_uwifi_usb != NULL) {
+		g_uwifi_usb->stat_done++;
+		g_uwifi_usb->last_done_us = now_us();
+	}
 	if (w != NULL) {
 		w->status = xfer->status;
 		w->actual = (int)xfer->actual_length;
 		w->done = 1;
 		sem_post(&w->sem);
 	}
+}
+
+/*
+ * One line per timed-out transfer: the counters separate "the event thread
+ * is not getting completions from the stack" (done/submits flat while
+ * evt_loops advances) from "the event thread itself is stuck" (evt_loops and
+ * last_loop_age frozen).
+ */
+static void
+uwifi_libusb_log_timeout(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
+    int timeout_ms)
+{
+	uint64_t now = now_us();
+	long long done_age = -1, loop_age = -1;
+
+	if (usb == NULL)
+		return;
+	if (usb->last_done_us != 0)
+		done_age = (long long)((now - usb->last_done_us) / 1000);
+	if (usb->last_loop_us != 0)
+		loop_age = (long long)((now - usb->last_loop_us) / 1000);
+	fprintf(stderr, "[usb] xfer timeout type=%s timeout_ms=%d submits=%llu "
+	    "done=%llu timeouts=%llu cancels=%llu evt_loops=%llu "
+	    "evt_errors=%llu last_done_age_ms=%lld last_loop_age_ms=%lld "
+	    "evt_rc=%d evt_errno=%d\n",
+	    xfer->type == LIBUSB_TRANSFER_TYPE_CONTROL ? "control" :
+	    xfer->type == LIBUSB_TRANSFER_TYPE_BULK ? "bulk" :
+	    xfer->type == LIBUSB_TRANSFER_TYPE_INTERRUPT ? "interrupt" :
+	    "other",
+	    timeout_ms, (unsigned long long)usb->stat_submits,
+	    (unsigned long long)usb->stat_done,
+	    (unsigned long long)usb->stat_timeout,
+	    (unsigned long long)usb->stat_cancelled,
+	    (unsigned long long)usb->evt_loops,
+	    (unsigned long long)usb->evt_errors, done_age, loop_age,
+	    usb->last_evt_rc, usb->last_evt_errno);
 }
 
 static int
@@ -220,11 +277,11 @@ uwifi_libusb_sync_xfer(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
 	struct timespec ts;
 	int rc;
 
-	(void)usb;
 	memset(&w, 0, sizeof(w));
 	if (sem_init(&w.sem, 0, 0) != 0)
 		return -LKPI_USB_BE_ERR_NOMEM;
 	xfer->user_data = &w;
+	usb->stat_submits++;
 	rc = libusb_submit_transfer(xfer);
 	if (rc != 0) {
 		sem_destroy(&w.sem);
@@ -233,13 +290,17 @@ uwifi_libusb_sync_xfer(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
 	clock_gettime(CLOCK_REALTIME, &ts);
 	ts.tv_sec += (time_t)((timeout_ms + 1000) / 1000);
 	if (sem_timedwait(&w.sem, &ts) != 0) {
+		usb->stat_timeout++;
 		/* cancel and give the callback a moment to run before the
 		 * transfer (and this stack frame) goes away */
 		(void)libusb_cancel_transfer(xfer);
+		usb->stat_cancelled++;
 		clock_gettime(CLOCK_REALTIME, &ts);
 		ts.tv_sec += 2;
 		(void)sem_timedwait(&w.sem, &ts);
 	}
+	if (!w.done || w.status == LIBUSB_TRANSFER_TIMED_OUT)
+		uwifi_libusb_log_timeout(usb, xfer, timeout_ms);
 	sem_destroy(&w.sem);
 	if (actual_out != NULL)
 		*actual_out = w.actual;
@@ -402,9 +463,9 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
 		return -LKPI_USB_BE_ERR_INVAL;
 	/*
 	 * The control transfer's buffer is the 8-byte setup followed by the
-	 * data stage.  libusb's fill_control_transfer differs between the
-	 * upstream API (separate setup/buffer/length) and FreeBSD base (one
-	 * combined buffer); keep one combined buffer either way.
+	 * data stage.  libusb upstream and FreeBSD base both take that combined
+	 * buffer in libusb_fill_control_transfer(), so one six-argument form
+	 * builds for both targets.
 	 */
 	ctrl_buf = calloc(1, LIBUSB_CONTROL_SETUP_SIZE + setup->wLength);
 	if (ctrl_buf == NULL)
@@ -420,14 +481,8 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
 		free(ctrl_buf);
 		return -LKPI_USB_BE_ERR_NOMEM;
 	}
-#ifdef __FreeBSD__
 	libusb_fill_control_transfer(xfer, usb->dev.handle, ctrl_buf,
 	    sync_xfer_complete, NULL, 5000);
-#else
-	libusb_fill_control_transfer(xfer, usb->dev.handle, ctrl_buf,
-	    ctrl_buf + LIBUSB_CONTROL_SETUP_SIZE, setup->wLength,
-	    sync_xfer_complete, NULL, 5000);
-#endif
 	rc = uwifi_libusb_sync_xfer(usb, xfer, 5000, &actual);
 	libusb_free_transfer(xfer);
 	if (rc == 0 && is_in && setup->wLength != 0) {
@@ -466,8 +521,17 @@ uwifi_libusb_event_thread(void *arg)
 
 	while (!usb->stop) {
 		struct timeval tv = { 0, 200000 };
+		int rc;
 
-		(void)libusb_handle_events_timeout(usb->dev.libusb, &tv);
+		errno = 0;
+		rc = libusb_handle_events_timeout(usb->dev.libusb, &tv);
+		usb->evt_loops++;
+		usb->last_loop_us = now_us();
+		if (rc != 0) {
+			usb->evt_errors++;
+			usb->last_evt_rc = rc;
+			usb->last_evt_errno = errno;
+		}
 	}
 	return NULL;
 }

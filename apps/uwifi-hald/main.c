@@ -57,7 +57,9 @@ uwifi_sleep_ms(unsigned int ms)
 	(void)nanosleep(&ts, NULL);
 }
 
+#ifdef __FreeBSD__
 int uwifi_daemon_run(const char *fw_dir);
+#endif
 
 static void
 log_sink(ulog_level_t level, const char *line)
@@ -317,8 +319,13 @@ main(int argc, char **argv)
 	lkpi_core_init();
 	lkpi_log_sink_register(log_sink);
 	if (daemon_flag) {
+#ifdef __FreeBSD__
 		fflush(NULL);
 		_exit(uwifi_daemon_run(fw_dir) == 0 ? 0 : 1);
+#else
+		fprintf(stderr, "daemon mode is only available on FreeBSD\n");
+		return (2);
+#endif
 	}
 	{
 		int rc = self_test(fw_dir);
