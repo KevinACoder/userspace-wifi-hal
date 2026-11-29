@@ -349,6 +349,7 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 		    be->transfer_buffer, s->wLength, 5000);
 		be->actual_length = rc > 0 ? (u32)rc : 0;
 		be->errorcode = rc >= 0 ? 0 : map_libusb_error(rc);
+#ifdef __FreeBSD__
 		if (be->complete != NULL) {
 			/* async control URB (the driver's usb_control_msg wait):
 			 * the result is delivered through the engine's completion
@@ -357,14 +358,32 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 			    rc > 0 ? rc : 0);
 			return 0;
 		}
+#endif
 		return rc >= 0 ? 0 : be->errorcode;
 	}
 
-	/* Synchronous lane: the caller blocks for the result.  Submitted
-	 * asynchronously and waited for, because the sync libusb helpers'
-	 * internal event pump conflicts with the backend's event thread on
-	 * FreeBSD (see uwifi_libusb_sync_xfer). */
+	/* Synchronous lane: the caller blocks for the result. */
 	if (be->timeout != 0) {
+#ifndef __FreeBSD__
+		/* Upstream libusb: the blocking helpers are safe next to the
+		 * backend's event thread. */
+		int actual = 0;
+
+		if (ep->type == USB_ENDPOINT_XFER_INT) {
+			rc = libusb_interrupt_transfer(usb->dev.handle, ep->addr,
+			    be->transfer_buffer,
+			    (int)be->transfer_buffer_length, &actual,
+			    (int)be->timeout);
+		} else {
+			rc = libusb_bulk_transfer(usb->dev.handle, ep->addr,
+			    be->transfer_buffer,
+			    (int)be->transfer_buffer_length, &actual,
+			    (int)be->timeout);
+		}
+		be->actual_length = actual > 0 ? (size_t)actual : 0;
+		be->errorcode = rc >= 0 ? 0 : map_libusb_error(rc);
+		return rc >= 0 ? 0 : be->errorcode;
+#else
 		struct libusb_transfer *xfer;
 		int actual = 0;
 
@@ -388,6 +407,7 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 		be->actual_length = actual > 0 ? (size_t)actual : 0;
 		be->errorcode = rc;
 		return rc;
+#endif
 	}
 
 	/* Asynchronous bulk/interrupt lane. */
@@ -461,6 +481,19 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
 	(void)port;
 	if (usb == NULL || setup == NULL)
 		return -LKPI_USB_BE_ERR_INVAL;
+#ifndef __FreeBSD__
+	/* Upstream libusb: the blocking helper is the transport that the
+	 * known-good self-test path used, and it is safe next to the backend's
+	 * event thread. */
+	rc = libusb_control_transfer(usb->dev.handle, setup->bmRequestType,
+	    setup->bRequest, setup->wValue, setup->wIndex, buffer,
+	    setup->wLength, 5000);
+	if (rc < 0)
+		return map_libusb_error(rc);
+	if (setup->wLength != 0 && rc != (int)setup->wLength)
+		return -LKPI_USB_BE_ERR_SHORT;
+	return 0;
+#else
 	/*
 	 * The control transfer's buffer is the 8-byte setup followed by the
 	 * data stage.  libusb upstream and FreeBSD base both take that combined
@@ -507,6 +540,7 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
 	if (rc < 0)
 		return rc;
 	return 0;
+#endif
 }
 
 /*
@@ -917,10 +951,14 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	}
 
 	lkpi_usb_be_register(&uwifi_libusb_ops, usb);
-	/* The POSIX backend completes asynchronously; the engine's default is
-	 * the RTOS blocking lane, which never runs the driver's URB callbacks
-	 * (no TX status, RX URBs time out).  Flip it before the probe. */
+#ifdef __FreeBSD__
+	/* FreeBSD base libusb's synchronous helpers run their own internal
+	 * event pump, which does not coexist with this backend's event thread.
+	 * The asynchronously completed lane plus the engine's callback drain is
+	 * the working shape there.  Upstream libusb has no such conflict, so
+	 * other targets keep the engine's blocking lane and the sync helpers. */
 	lkpi_usb_force_sync_set(false);
+#endif
 	usb->stop = 0;
 	usb->debug = getenv("UWIFI_LIBUSB_DEBUG") != NULL;
 	if (pthread_create(&usb->event_thread, NULL,
