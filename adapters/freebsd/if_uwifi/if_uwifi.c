@@ -409,8 +409,16 @@ uwifi_transmit(struct ieee80211com *ic, struct mbuf *m)
 	struct ieee80211_key *k;
 	int error;
 
+	/*
+	 * ic_transmit() ownership: when this function returns an error,
+	 * ieee80211_parent_xmitpkt() reads the node reference back from
+	 * m->m_pkthdr.rcvif and frees both the node and the mbuf.  The driver
+	 * must therefore leave rcvif untouched and free neither of them on
+	 * the error paths (rtwn(4) does the same).  Freeing them here dropped
+	 * an extra reference on every failed transmit, which freed nodes that
+	 * were still installed as a vap's iv_bss.
+	 */
 	ni = (struct ieee80211_node *)m->m_pkthdr.rcvif;
-	m->m_pkthdr.rcvif = NULL;
 	/*
 	 * net80211 sets IEEE80211_FC1_PROTECTED in ieee80211_output() but the
 	 * actual privacy encapsulation (CCMP header, PN, MIC and the software
@@ -425,20 +433,18 @@ uwifi_transmit(struct ieee80211com *ic, struct mbuf *m)
 	wh = mtod(m, struct ieee80211_frame *);
 	if ((wh->i_fc[1] & IEEE80211_FC1_PROTECTED) != 0) {
 		k = ni != NULL ? ieee80211_crypto_encap(ni, m) : NULL;
-		if (k == NULL) {
-			if (ni != NULL)
-				ieee80211_free_node(ni);
-			m_freem(m);
-			return (ENOBUFS);
-		}
+		if (k == NULL)
+			return (ENOBUFS);	/* caller frees ni + m */
 	}
 	error = uwifi_tx_start(sc, ni, m, 0);
-	if (error != 0) {
-		if (ni != NULL)
-			ieee80211_free_node(ni);
-		m_freem(m);
-	}
-	return (error);
+	if (error != 0)
+		return (error);			/* caller frees ni + m */
+	/*
+	 * Success: the driver owns the mbuf and the node reference from here;
+	 * uwifi_tx_complete()/the reaper release both.
+	 */
+	m->m_pkthdr.rcvif = NULL;
+	return (0);
 }
 
 static int
@@ -462,14 +468,21 @@ uwifi_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 	if (params != NULL && (params->ibp_flags & IEEE80211_BPF_CRYPTO) != 0) {
 		k = ieee80211_crypto_encap(ni, m);
 		if (k == NULL) {
-			ieee80211_free_node(ni);
-			m_freem(m);
+			m_freem(m);		/* caller frees ni */
 			return (ENOBUFS);
 		}
 	}
 	error = uwifi_tx_start(sc, ni, m, 1);
 	if (error != 0) {
-		ieee80211_free_node(ni);
+		/*
+		 * ic_raw_xmit() ownership: on error ieee80211_raw_output()
+		 * frees the node reference, the driver only frees the mbuf
+		 * (rtwn(4)/if_rtwn_tx.c does the same).  The old code freed
+		 * the node here too, so every failed probe or management
+		 * frame released one reference too many.
+		 */
+		if ((m->m_flags & M_TXCB) != 0)
+			ieee80211_process_callback(ni, m, 1);
 		m_freem(m);
 	}
 	return (error);
