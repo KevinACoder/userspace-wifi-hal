@@ -285,6 +285,17 @@ open_wifi(libusb_context *ctx, libusb_device_handle **out, struct dev_info *di)
 	return (0);
 }
 
+/*
+ * FreeBSD base libusb reports the control transfer's actual length including
+ * the eight-byte setup stage; upstream libusb (and libusb_control_transfer())
+ * reports the data stage only.  Both mean "four bytes of register data".
+ */
+static int
+ctrl_actual_ok(int actual)
+{
+	return (actual == 4 || actual == LIBUSB_CONTROL_SETUP_SIZE + 4);
+}
+
 static void
 record(struct mode_result *r, int idx, int rc, uint64_t us)
 {
@@ -412,7 +423,8 @@ run_async(libusb_context *ctx, libusb_device_handle *h, struct mode_result *r,
 		}
 		if (c->done)
 			record(r, i, c->status == LIBUSB_TRANSFER_COMPLETED &&
-			    c->actual == 4 ? 0 : c->status == LIBUSB_TRANSFER_TIMED_OUT ?
+			    ctrl_actual_ok(c->actual) ? 0 :
+			    c->status == LIBUSB_TRANSFER_TIMED_OUT ?
 			    LIBUSB_ERROR_TIMEOUT : LIBUSB_ERROR_IO, now_us() - t0);
 		else {
 			record(r, i, LIBUSB_ERROR_TIMEOUT, now_us() - t0);
@@ -504,7 +516,8 @@ run_thread(libusb_context *ctx, libusb_device_handle *h, struct mode_result *r,
 		done = c->done != 0;
 		if (done)
 			record(r, i, c->status == LIBUSB_TRANSFER_COMPLETED &&
-			    c->actual == 4 ? 0 : c->status == LIBUSB_TRANSFER_TIMED_OUT ?
+			    ctrl_actual_ok(c->actual) ? 0 :
+			    c->status == LIBUSB_TRANSFER_TIMED_OUT ?
 			    LIBUSB_ERROR_TIMEOUT : LIBUSB_ERROR_IO, now_us() - t0);
 		else {
 			record(r, i, LIBUSB_ERROR_TIMEOUT, now_us() - t0);
