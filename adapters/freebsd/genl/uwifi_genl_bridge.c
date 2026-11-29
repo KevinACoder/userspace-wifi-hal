@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include <linux/skbuff.h>
 #include <linux/etherdevice.h>
@@ -26,11 +27,13 @@
 #include "uwifi_genl_client.h"
 #include "uwifi_genl_bridge.h"
 
-#define UWIFI_TXMAP_MAX		64
+#define UWIFI_TXMAP_MAX		128
+#define UWIFI_TXMAP_STALE_MS	3000
 
 struct uwifi_txmap {
 	const struct sk_buff	*skb;
 	uint64_t		cookie;
+	uint64_t		stamp;		/* CLOCK_MONOTONIC ms */
 };
 
 struct uwifi_bridge {
@@ -46,20 +49,53 @@ struct uwifi_bridge {
 
 static struct uwifi_bridge g_bridge;
 
-static void
+static uint64_t
+now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+}
+
+/*
+ * Remember which kernel cookie a skb belongs to so the HAL's tx_complete
+ * callback can tell the kernel which frame completed.  The table used to
+ * silently drop the mapping when full; the kernel then never got a TX_DONE
+ * for that frame and leaked its txq entry.  UWFI_TXQ_MAX lost completions
+ * later made the driver reject every TX (auth frames included), which is how
+ * the intermittent association stall looked.  Never drop silently: either
+ * reuse a stale slot (the HAL will never complete a frame this old) or
+ * report the failure so the caller can complete the frame immediately.
+ */
+static int
 txmap_add(const struct sk_buff *skb, uint64_t cookie)
 {
-	int i;
+	uint64_t now = now_ms();
+	int i, stale = -1;
 
 	pthread_mutex_lock(&g_bridge.lock);
 	for (i = 0; i < UWIFI_TXMAP_MAX; i++) {
 		if (g_bridge.txmap[i].skb == NULL) {
 			g_bridge.txmap[i].skb = skb;
 			g_bridge.txmap[i].cookie = cookie;
-			break;
+			g_bridge.txmap[i].stamp = now;
+			pthread_mutex_unlock(&g_bridge.lock);
+			return (1);
 		}
+		if (stale < 0 &&
+		    now - g_bridge.txmap[i].stamp > UWIFI_TXMAP_STALE_MS)
+			stale = i;
+	}
+	if (stale >= 0) {
+		g_bridge.txmap[stale].skb = skb;
+		g_bridge.txmap[stale].cookie = cookie;
+		g_bridge.txmap[stale].stamp = now;
+		pthread_mutex_unlock(&g_bridge.lock);
+		return (1);
 	}
 	pthread_mutex_unlock(&g_bridge.lock);
+	return (0);
 }
 
 static uint64_t
@@ -74,6 +110,7 @@ txmap_take(const struct sk_buff *skb)
 			cookie = g_bridge.txmap[i].cookie;
 			g_bridge.txmap[i].skb = NULL;
 			g_bridge.txmap[i].cookie = 0;
+			g_bridge.txmap[i].stamp = 0;
 			break;
 		}
 	}
@@ -162,6 +199,8 @@ bridge_tx_complete(struct ieee80211_hw *hw, struct sk_buff *skb)
 	if (g_bridge.genl == NULL || skb == NULL)
 		return;
 	cookie = txmap_take(skb);
+	if (cookie == 0 && getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+		fprintf(stderr, "bridge: TXDONE-MISS (no cookie for skb)\n");
 	uwifi_genl_tx_done(g_bridge.genl, cookie, 1, 0);
 }
 
@@ -258,7 +297,15 @@ bridge_tx(struct uwifi_genl_event *ev)
 		    (unsigned)skb->data[0], (unsigned)skb->data[1],
 		    ccmp_keyid, (unsigned long long)ccmp_pn);
 	}
-	txmap_add(skb, ev->cookie);
+	if (!txmap_add(skb, ev->cookie)) {
+		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+			fprintf(stderr, "bridge: TXMAP-FULL cookie=%llu len=%u\n",
+			    (unsigned long long)ev->cookie,
+			    (unsigned)ev->frame_len);
+		uwifi_genl_tx_done(g_bridge.genl, ev->cookie, 0, ENOSPC);
+		kfree_skb(skb);
+		return;
+	}
 	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif, g_bridge.sta, skb);
 }
 

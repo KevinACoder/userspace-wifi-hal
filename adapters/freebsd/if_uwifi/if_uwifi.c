@@ -52,6 +52,7 @@ struct uwifi_tx {
 	struct mbuf		*m;
 	struct ieee80211_node	*ni;
 	int			raw;
+	int			birth;		/* ticks at queue time */
 	TAILQ_ENTRY(uwifi_tx)	next;
 };
 
@@ -88,10 +89,16 @@ struct uwifi_softc {
 	uint64_t		cookie;
 	TAILQ_HEAD(, uwifi_tx)	txq;
 	int			ntx;
+	u_int			txq_full;
+	u_int			txdone_ok;
+	u_int			txdone_miss;
+	u_int			tx_reaped;
+	int			detaching;
 	STAILQ_HEAD(, uwifi_rx)	rxq;
 	struct task		rx_task;
 	STAILQ_HEAD(, uwifi_txdone) txdoneq;
 	struct task		txdone_task;
+	struct timeout_task	tx_reap_task;
 };
 
 static struct uwifi_softc uwifi_sc;
@@ -105,6 +112,16 @@ static int uwifi_debug;
 SYSCTL_NODE(_hw, OID_AUTO, uwifi, CTLFLAG_RW, 0, "if_uwifi bridge");
 SYSCTL_INT(_hw_uwifi, OID_AUTO, debug, CTLFLAG_RWTUN, &uwifi_debug, 0,
     "if_uwifi TX trace level (0=off)");
+SYSCTL_INT(_hw_uwifi, OID_AUTO, ntx, CTLFLAG_RD, &uwifi_sc.ntx, 0,
+    "TX entries currently in flight");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, txq_full, CTLFLAG_RD, &uwifi_sc.txq_full, 0,
+    "TX rejected because the in-flight queue was full");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, txdone_ok, CTLFLAG_RD, &uwifi_sc.txdone_ok,
+    0, "TX completions matched to a queue entry");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, txdone_miss, CTLFLAG_RD,
+    &uwifi_sc.txdone_miss, 0, "TX completions with no matching queue entry");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_reaped, CTLFLAG_RD, &uwifi_sc.tx_reaped,
+    0, "TX entries completed by the lost-completion reaper");
 
 static void uwifi_parent(struct ieee80211com *);
 static int uwifi_wme_update(struct ieee80211com *);
@@ -118,6 +135,7 @@ static void uwifi_scan_end(struct ieee80211com *);
 static void uwifi_set_channel(struct ieee80211com *);
 static void uwifi_rx_task(void *, int);
 static void uwifi_txdone_task(void *, int);
+static void uwifi_tx_reap(void *, int);
 static void uwifi_tx_trace(struct uwifi_softc *, struct ieee80211_node *,
     struct mbuf *, int);
 static struct ieee80211vap *uwifi_vap_create(struct ieee80211com *,
@@ -338,9 +356,17 @@ uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
 
 	if (m->m_pkthdr.len < 24 || m->m_pkthdr.len > UWIFI_FRAME_MAX)
 		return (EMSGSIZE);
+	/*
+	 * Refuse before queueing: the old code inserted the entry first and
+	 * then returned ENETDOWN when the daemon was gone, leaking the mbuf,
+	 * the node reference and a txq slot.
+	 */
+	if (!sc->daemon_up || sc->genl_family == 0)
+		return (ENETDOWN);
 	uwifi_tx_trace(sc, ni, m, raw);
 	mtx_lock(&sc->sc_mtx);
 	if (sc->ntx >= UWIFI_TXQ_MAX) {
+		sc->txq_full++;
 		mtx_unlock(&sc->sc_mtx);
 		return (ENOBUFS);
 	}
@@ -354,12 +380,11 @@ uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
 	tx->m = m;
 	tx->ni = ni;
 	tx->raw = raw;
+	tx->birth = ticks;
 	TAILQ_INSERT_TAIL(&sc->txq, tx, next);
 	sc->ntx++;
 	mtx_unlock(&sc->sc_mtx);
 
-	if (!sc->daemon_up)
-		return (ENETDOWN);
 	if (ni != NULL) {
 		rate = (uint16_t)ni->ni_txrate.dot11rate;
 		if (ni->ni_macaddr[0] & 0x01)
@@ -454,6 +479,53 @@ uwifi_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 /* TX completion (daemon -> kernel)                                    */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Lost TX completions must not wedge the data path.  Every completed frame
+ * is removed from txq by uwifi_tx_complete(); a completion the daemon never
+ * sends (HAL/driver status report dropped, daemon bookkeeping miss) used to
+ * leave its entry - mbuf, node reference and txq slot - pinned forever.
+ * After UWIFI_TXQ_MAX such entries uwifi_tx_start() refused *every* frame
+ * with ENOBUFS, management frames included, and the net80211 join then sat
+ * in AUTH without ever getting its AUTH frame onto the air.
+ *
+ * The kernel mbuf/node reference here is only used for the completion
+ * callback: the daemon copied the frame before this point, so completing a
+ * stale entry (with an error status) is safe even if the radio is still
+ * transmitting it.
+ */
+#define	UWIFI_TX_LIFETIME	(2 * hz)
+
+static void
+uwifi_tx_reap(void *arg, int pending)
+{
+	struct uwifi_softc *sc = arg;
+	struct uwifi_tx *tx, *txn;
+	TAILQ_HEAD(, uwifi_tx) reap = TAILQ_HEAD_INITIALIZER(reap);
+	int now = ticks;
+
+	(void)pending;
+	mtx_lock(&sc->sc_mtx);
+	if (sc->detaching) {
+		mtx_unlock(&sc->sc_mtx);
+		return;
+	}
+	TAILQ_FOREACH_SAFE(tx, &sc->txq, next, txn) {
+		if (now - tx->birth < UWIFI_TX_LIFETIME)
+			continue;
+		TAILQ_REMOVE(&sc->txq, tx, next);
+		sc->ntx--;
+		sc->tx_reaped++;
+		TAILQ_INSERT_TAIL(&reap, tx, next);
+	}
+	mtx_unlock(&sc->sc_mtx);
+	while ((tx = TAILQ_FIRST(&reap)) != NULL) {
+		TAILQ_REMOVE(&reap, tx, next);
+		ieee80211_tx_complete(tx->ni, tx->m, 0);
+		free(tx, M_TEMP);
+	}
+	taskqueue_enqueue_timeout(sc->ic.ic_tq, &sc->tx_reap_task, hz);
+}
+
 static void
 uwifi_tx_complete(struct uwifi_softc *sc, uint64_t cookie, int acked, int rc)
 {
@@ -469,8 +541,11 @@ uwifi_tx_complete(struct uwifi_softc *sc, uint64_t cookie, int acked, int rc)
 		}
 	}
 	mtx_unlock(&sc->sc_mtx);
-	if (tx == NULL)
+	if (tx == NULL) {
+		sc->txdone_miss++;
 		return;
+	}
+	sc->txdone_ok++;
 	(void)acked;
 	ieee80211_tx_complete(tx->ni, tx->m, rc > 0 ? rc : 0);
 	free(tx, M_TEMP);
@@ -955,6 +1030,8 @@ uwifi_attach(void)
 	uwifi_getradiocaps(ic, IEEE80211_CHAN_MAX, &ic->ic_nchans,
 	    ic->ic_channels);
 	ieee80211_ifattach(ic);
+	TIMEOUT_TASK_INIT(ic->ic_tq, &sc->tx_reap_task, 0, uwifi_tx_reap, sc);
+	taskqueue_enqueue_timeout(ic->ic_tq, &sc->tx_reap_task, hz);
 	ic->ic_raw_xmit = uwifi_raw_xmit;
 	ic->ic_transmit = uwifi_transmit;
 	ic->ic_parent = uwifi_parent;
@@ -981,6 +1058,11 @@ uwifi_detach(void)
 
 	ieee80211_draintask(&sc->ic, &sc->rx_task);
 	ieee80211_draintask(&sc->ic, &sc->txdone_task);
+	mtx_lock(&sc->sc_mtx);
+	sc->detaching = 1;
+	mtx_unlock(&sc->sc_mtx);
+	taskqueue_cancel_timeout(sc->ic.ic_tq, &sc->tx_reap_task, NULL);
+	taskqueue_drain_timeout(sc->ic.ic_tq, &sc->tx_reap_task);
 	ieee80211_ifdetach(&sc->ic);
 	mtx_lock(&sc->sc_mtx);
 	while ((tx = TAILQ_FIRST(&sc->txq)) != NULL) {
