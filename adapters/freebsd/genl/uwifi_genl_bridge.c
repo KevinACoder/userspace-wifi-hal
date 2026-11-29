@@ -419,8 +419,26 @@ uwifi_genl_bridge_poll(int timeout_ms)
 
 	if (g_bridge.genl == NULL)
 		return (0);
-	if (uwifi_genl_recv(g_bridge.genl, &ev, timeout_ms) == 1)
-		bridge_handle(&ev);
+	{
+		int r, n = 0;
+
+		r = uwifi_genl_recv(g_bridge.genl, &ev, timeout_ms);
+		if (r == 1) {
+			bridge_handle(&ev);
+			n++;
+			/* Drain the rest of the burst without sleeping: the
+			 * kernel drops events when this socket's receive
+			 * buffer is full (see the SO_RCVBUF note in the
+			 * client). */
+			while (n < 64 &&
+			    uwifi_genl_recv(g_bridge.genl, &ev, 0) == 1) {
+				bridge_handle(&ev);
+				n++;
+			}
+		} else if (r < 0 && getenv("UWIFI_BRIDGE_DEBUG") != NULL) {
+			fprintf(stderr, "bridge: recv error %d\n", r);
+		}
+	}
 	return (0);
 }
 

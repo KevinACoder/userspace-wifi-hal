@@ -269,6 +269,22 @@ uwifi_genl_open(const char *family, char *err, size_t errlen)
 		free(g);
 		return (NULL);
 	}
+	/*
+	 * The kernel side (nl_send()) silently drops a multicast message when
+	 * the receiver's socket buffer is full.  A scan/wpa retry burst can
+	 * queue TX events faster than this process drains them; the lost ones
+	 * are frames net80211 believes were transmitted (AUTH included), which
+	 * leaves association stuck in ASSOCIATING/SCANNING.  Keep a lot of
+	 * slack here so bursts are absorbed instead of dropped.
+	 */
+	{
+		int rcvbuf = 4 * 1024 * 1024;
+
+		if (setsockopt(g->fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf,
+		    sizeof(rcvbuf)) < 0)
+			fprintf(stderr, "netlink: SO_RCVBUF: %s\n",
+			    strerror(errno));
+	}
 	memset(&sa, 0, sizeof(sa));
 	sa.nl_family = AF_NETLINK;
 	sa.nl_pid = (uint32_t)getpid();
