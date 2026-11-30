@@ -43,11 +43,22 @@ struct uwifi_bridge {
 	struct ieee80211_sta	*sta;
 	pthread_mutex_t		lock;
 	struct uwifi_txmap	txmap[UWIFI_TXMAP_MAX];
+	struct uwifi_bridge_stats stats;
 	int			started;
 	int			stop;
 };
 
 static struct uwifi_bridge g_bridge;
+
+/*
+ * bridge_tx() runs in the daemon's main thread while bridge_tx_complete() is
+ * called from the HAL's event thread; the counters are updated from both.
+ */
+static void
+stat_inc(uint64_t *counter)
+{
+	__atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+}
 
 static uint64_t
 now_ms(void)
@@ -183,6 +194,7 @@ bridge_rx(struct ieee80211_hw *hw, struct ieee80211_rx_status *rs,
 	(void)hw;
 	if (g_bridge.genl == NULL || rs == NULL || skb == NULL)
 		return;
+	stat_inc(&g_bridge.stats.rx_ev);
 	if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
 		fprintf(stderr, "bridge: RX len=%u freq=%u signal=%d\n",
 		    skb->len, rs->freq, rs->signal);
@@ -199,8 +211,13 @@ bridge_tx_complete(struct ieee80211_hw *hw, struct sk_buff *skb)
 	if (g_bridge.genl == NULL || skb == NULL)
 		return;
 	cookie = txmap_take(skb);
-	if (cookie == 0 && getenv("UWIFI_BRIDGE_DEBUG") != NULL)
-		fprintf(stderr, "bridge: TXDONE-MISS (no cookie for skb)\n");
+	if (cookie == 0) {
+		stat_inc(&g_bridge.stats.txdone_miss);
+		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+			fprintf(stderr,
+			    "bridge: TXDONE-MISS (no cookie for skb)\n");
+	}
+	stat_inc(&g_bridge.stats.txdone);
 	uwifi_genl_tx_done(g_bridge.genl, cookie, 1, 0);
 }
 
@@ -257,11 +274,37 @@ bridge_tx(struct uwifi_genl_event *ev)
 {
 	struct sk_buff *skb;
 	struct ieee80211_tx_info *info;
+	const uint8_t *frame;
+	uint8_t fc0;
 	int ccmp_keyid = -1;
 	uint64_t ccmp_pn = 0;
 
-	if (ev->frame == NULL || ev->frame_len < 24)
+	if (ev->frame == NULL || ev->frame_len < 24) {
+		stat_inc(&g_bridge.stats.tx_bad);
 		return;
+	}
+	frame = ev->frame;
+	fc0 = frame[0];
+	stat_inc(&g_bridge.stats.tx_ev);
+	if ((fc0 & 0x0c) == 0x00) {		/* management */
+		switch (fc0 & 0xf0) {
+		case 0xb0:			/* AUTH */
+			stat_inc(&g_bridge.stats.tx_auth);
+			break;
+		case 0x00:			/* ASSOC_REQ */
+		case 0x20:			/* REASSOC_REQ */
+			stat_inc(&g_bridge.stats.tx_assoc);
+			break;
+		case 0x40:			/* PROBE_REQ */
+			stat_inc(&g_bridge.stats.tx_probe);
+			break;
+		default:
+			stat_inc(&g_bridge.stats.tx_other_mgmt);
+			break;
+		}
+	} else if ((fc0 & 0x0c) == 0x08) {	/* data */
+		stat_inc(&g_bridge.stats.tx_data);
+	}
 	/*
 	 * The driver pushes its per-frame transmit descriptor into the skb
 	 * headroom (48 bytes for rtw88).  Frames arriving from the kernel have
@@ -269,6 +312,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 	 */
 	skb = alloc_skb((unsigned int)ev->frame_len + 64, GFP_KERNEL);
 	if (skb == NULL) {
+		stat_inc(&g_bridge.stats.tx_alloc_fail);
 		uwifi_genl_tx_done(g_bridge.genl, ev->cookie, 0, 1);
 		return;
 	}
@@ -298,6 +342,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 		    ccmp_keyid, (unsigned long long)ccmp_pn);
 	}
 	if (!txmap_add(skb, ev->cookie)) {
+		stat_inc(&g_bridge.stats.txmap_full);
 		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
 			fprintf(stderr, "bridge: TXMAP-FULL cookie=%llu len=%u\n",
 			    (unsigned long long)ev->cookie,
@@ -306,6 +351,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 		kfree_skb(skb);
 		return;
 	}
+	stat_inc(&g_bridge.stats.tx_to_driver);
 	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif, g_bridge.sta, skb);
 }
 
@@ -338,12 +384,14 @@ bridge_handle(struct uwifi_genl_event *ev)
 		bridge_tx(ev);
 		break;
 	case UWIFI_EVT_SCAN_START:
+		stat_inc(&g_bridge.stats.scan_start);
 		lkpi80211_drv_scan_start(g_bridge.hw);
 		break;
 	case UWIFI_EVT_SCAN_CHAN:
 	case UWIFI_EVT_SET_CHANNEL: {
 		uint8_t ch = 0;
 
+		stat_inc(&g_bridge.stats.set_channel);
 		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
 			fprintf(stderr, "bridge: CHAN freq=%u\n", ev->freq);
 		if (ev->freq >= 2412 && ev->freq <= 2472)
@@ -353,9 +401,11 @@ bridge_handle(struct uwifi_genl_event *ev)
 		break;
 	}
 	case UWIFI_EVT_SCAN_END:
+		stat_inc(&g_bridge.stats.scan_end);
 		lkpi80211_drv_scan_complete(g_bridge.hw);
 		break;
 	case UWIFI_EVT_VIF_ADD:
+		stat_inc(&g_bridge.stats.vif_add);
 		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
 			fprintf(stderr, "bridge: VIF_ADD type=%u\n",
 			    ev->vif_type);
@@ -369,6 +419,7 @@ bridge_handle(struct uwifi_genl_event *ev)
 		}
 		break;
 	case UWIFI_EVT_START:
+		stat_inc(&g_bridge.stats.start);
 		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
 			fprintf(stderr, "bridge: START\n");
 		if (!g_bridge.started) {
@@ -383,9 +434,11 @@ bridge_handle(struct uwifi_genl_event *ev)
 		}
 		break;
 	case UWIFI_EVT_BSS:
+		stat_inc(&g_bridge.stats.bss);
 		bridge_bss(ev);
 		break;
 	case UWIFI_EVT_STA_ADD:
+		stat_inc(&g_bridge.stats.sta_add);
 		if (g_bridge.vif != NULL) {
 			g_bridge.sta = lkpi80211_drv_sta_add(g_bridge.hw,
 			    g_bridge.vif, ev->mac, 1);
@@ -440,6 +493,39 @@ uwifi_genl_bridge_poll(int timeout_ms)
 		}
 	}
 	return (0);
+}
+
+void
+uwifi_genl_bridge_dump_stats(void)
+{
+	struct uwifi_genl_stats cs;
+	struct uwifi_bridge_stats *bs = &g_bridge.stats;
+
+	uwifi_genl_get_stats(g_bridge.genl, &cs);
+#define	SL(_field)	(unsigned long long)__atomic_load_n(&bs->_field, \
+			    __ATOMIC_RELAXED)
+	fprintf(stderr,
+	    "bridge-stats: ev_recv=%llu parse_err=%llu recv_err=%llu "
+	    "skipped=%llu batches=%llu multi_batches=%llu max_batch=%llu "
+	    "rcvbuf=%d tx_ev=%llu auth=%llu assoc=%llu probe=%llu data=%llu "
+	    "other_mgmt=%llu tx_bad=%llu tx_alloc_fail=%llu txmap_full=%llu "
+	    "tx_to_driver=%llu txdone=%llu txdone_miss=%llu rx_ev=%llu "
+	    "scan_start=%llu scan_end=%llu set_channel=%llu vif_add=%llu "
+	    "start=%llu bss=%llu sta_add=%llu\n",
+	    (unsigned long long)cs.ev_recv,
+	    (unsigned long long)cs.parse_err,
+	    (unsigned long long)cs.recv_err,
+	    (unsigned long long)cs.skipped,
+	    (unsigned long long)cs.recv_batches,
+	    (unsigned long long)cs.multi_batches,
+	    (unsigned long long)cs.max_batch,
+	    cs.rcvbuf,
+	    SL(tx_ev), SL(tx_auth), SL(tx_assoc), SL(tx_probe), SL(tx_data),
+	    SL(tx_other_mgmt), SL(tx_bad), SL(tx_alloc_fail),
+	    SL(txmap_full), SL(tx_to_driver), SL(txdone), SL(txdone_miss),
+	    SL(rx_ev), SL(scan_start), SL(scan_end), SL(set_channel),
+	    SL(vif_add), SL(start), SL(bss), SL(sta_add));
+#undef	SL
 }
 
 void

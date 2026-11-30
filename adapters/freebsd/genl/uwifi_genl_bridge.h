@@ -6,9 +6,41 @@
 
 #include <stdint.h>
 
+/*
+ * Bridge-side counters.  They are split by direction so a lost AUTH can be
+ * attributed without a debugger: tx_ev/auth count what the userspace bridge
+ * actually received from the kernel, txdone/txdone_miss what came back from
+ * the HAL, and rx_ev/scan_* what went the other way.
+ */
+struct uwifi_bridge_stats {
+	uint64_t	tx_ev;
+	uint64_t	tx_auth;
+	uint64_t	tx_assoc;
+	uint64_t	tx_probe;
+	uint64_t	tx_data;
+	uint64_t	tx_other_mgmt;
+	uint64_t	tx_bad;
+	uint64_t	tx_alloc_fail;
+	uint64_t	txmap_full;
+	uint64_t	tx_to_driver;
+	uint64_t	txdone;
+	uint64_t	txdone_miss;
+	uint64_t	rx_ev;
+	uint64_t	scan_start;
+	uint64_t	scan_end;
+	uint64_t	set_channel;
+	uint64_t	vif_add;
+	uint64_t	start;
+	uint64_t	bss;
+	uint64_t	sta_add;
+};
+
 int uwifi_genl_bridge_register(void);
 int uwifi_genl_bridge_start(void);
 int uwifi_genl_bridge_poll(int timeout_ms);
 void uwifi_genl_bridge_stop(void);
+
+/* Print one "bridge-stats: ..." line (client receive counters included). */
+void uwifi_genl_bridge_dump_stats(void);
 
 #endif

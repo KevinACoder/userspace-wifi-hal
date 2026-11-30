@@ -124,8 +124,23 @@ FREEBSD_CFLAGS := $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 		  -include unistd.h -include time.h
 FREEBSD_LIBS := -L$(FREEBSD_SYSROOT)/usr/lib -lusb -lpthread -lrt -lm
 
+# FreeBSD genl mock: hardware-independent receiver for the if_uwifi bridge.
+# Two binaries share the same main loop; the legacy one builds the same client
+# with UWIFI_GENL_TEST_LEGACY_RECV, which keeps the old one-message-per-recv
+# parser while retaining the current RX metadata.  That isolates the
+# receive-path change for an A/B test on the board without a radio.  Test
+# fixture only, never a product target.
+MOCK_DIR	:= tests/freebsd/genl_mock
+MOCK_FIXED	:= $(FREEBSD_DIR)/genl_mock/uwifi-genl-mock-fixed
+MOCK_LEGACY	:= $(FREEBSD_DIR)/genl_mock/uwifi-genl-mock-legacy
+MOCK_CPPFLAGS	:= -Iadapters/freebsd/genl -I$(FREEBSD_SHIM)
+MOCK_CFLAGS	:= $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
+		   -fuse-ld=lld -B$(FREEBSD_LLVM) -static \
+		   -include stdlib.h -include string.h -include stdio.h \
+		   -include unistd.h -include time.h
+
 .PHONY: all host hal bsd-only check-license check-public-language clean \
-	linux-aarch64 linux-hwsim freebsd-aarch64
+	linux-aarch64 linux-hwsim freebsd-aarch64 mock-freebsd
 
 all: host
 
@@ -188,3 +203,29 @@ $(FREEBSD_BIN): $(FREEBSD_OBJS)
 $(FREEBSD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(FREEBSD_CC) $(FREEBSD_CPPFLAGS) $(FREEBSD_CFLAGS) -c $< -o $@
+
+# --- hardware-independent receive-path A/B fixture ----------------------
+mock-freebsd: $(MOCK_FIXED) $(MOCK_LEGACY)
+
+$(FREEBSD_DIR)/genl_mock/main.o: $(MOCK_DIR)/main.c
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) -c $< -o $@
+
+$(FREEBSD_DIR)/genl_mock/client-fixed.o: adapters/freebsd/genl/uwifi_genl_client.c
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) -c $< -o $@
+
+$(FREEBSD_DIR)/genl_mock/client-legacy.o: adapters/freebsd/genl/uwifi_genl_client.c
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) \
+		-DUWIFI_GENL_TEST_LEGACY_RECV=1 -c $< -o $@
+
+$(MOCK_FIXED): $(FREEBSD_DIR)/genl_mock/main.o \
+		$(FREEBSD_DIR)/genl_mock/client-fixed.o
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(MOCK_CFLAGS) -o $@ $^
+
+$(MOCK_LEGACY): $(FREEBSD_DIR)/genl_mock/main.o \
+		$(FREEBSD_DIR)/genl_mock/client-legacy.o
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(MOCK_CFLAGS) -o $@ $^

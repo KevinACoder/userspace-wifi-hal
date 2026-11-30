@@ -37,12 +37,25 @@ void uwifi_libusb_close(struct uwifi_libusb *usb);
 extern const struct rtw_chip_info rtw8821c_hw_spec;
 
 static volatile sig_atomic_t g_stop;
+static volatile sig_atomic_t g_stats;
 
 static void
 daemon_signal(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+}
+
+/*
+ * SIGUSR1 only raises a flag: the bridge counters are printed from the main
+ * loop, where calling into stdio is safe (a signal handler may interrupt a
+ * HAL/USB callback, and the counters are read with atomics).
+ */
+static void
+daemon_stats_signal(int sig)
+{
+	(void)sig;
+	g_stats = 1;
 }
 
 static int
@@ -98,6 +111,7 @@ uwifi_daemon_run(const char *fw_dir)
 		return (1);
 	signal(SIGINT, daemon_signal);
 	signal(SIGTERM, daemon_signal);
+	signal(SIGUSR1, daemon_stats_signal);
 	uwifi_genl_bridge_register();
 	usb = uwifi_libusb_open(0x0bda, 0xc820, err, sizeof(err));
 	if (usb == NULL) {
@@ -122,8 +136,14 @@ uwifi_daemon_run(const char *fw_dir)
 		return (1);
 	}
 	fprintf(stderr, "uwifi-hald: radio ready, entering the bridge loop\n");
-	while (!g_stop)
+	while (!g_stop) {
+		if (g_stats) {
+			g_stats = 0;
+			uwifi_genl_bridge_dump_stats();
+		}
 		uwifi_genl_bridge_poll(100);
+	}
+	uwifi_genl_bridge_dump_stats();
 	uwifi_genl_bridge_stop();
 	uwifi_libusb_close(usb);
 	return (0);
