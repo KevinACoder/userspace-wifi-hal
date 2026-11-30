@@ -125,9 +125,9 @@ FREEBSD_CFLAGS := $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 FREEBSD_LIBS := -L$(FREEBSD_SYSROOT)/usr/lib -lusb -lpthread -lrt -lm
 
 # FreeBSD genl mock: hardware-independent receiver for the if_uwifi bridge.
-# Two binaries share the same main loop; the legacy one builds the same client
-# with UWIFI_GENL_TEST_LEGACY_RECV, which keeps the old one-message-per-recv
-# parser while retaining the current RX metadata.  That isolates the
+# Both variants link the product client; the legacy variant selects the pre-fix
+# one-message-per-recv parser from tests/freebsd/genl_mock/legacy_recv.c via a
+# test-only macro.  The product client has no test branch.  This isolates the
 # receive-path change for an A/B test on the board without a radio.  Test
 # fixture only, never a product target.
 MOCK_DIR	:= tests/freebsd/genl_mock
@@ -207,25 +207,34 @@ $(FREEBSD_DIR)/%.o: %.c
 # --- hardware-independent receive-path A/B fixture ----------------------
 mock-freebsd: $(MOCK_FIXED) $(MOCK_LEGACY)
 
-$(FREEBSD_DIR)/genl_mock/main.o: $(MOCK_DIR)/main.c
+$(FREEBSD_DIR)/genl_mock/main-fixed.o: $(MOCK_DIR)/main.c \
+		adapters/freebsd/genl/uwifi_genl_client.h
 	@mkdir -p $(dir $@)
 	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) -c $< -o $@
 
-$(FREEBSD_DIR)/genl_mock/client-fixed.o: adapters/freebsd/genl/uwifi_genl_client.c
-	@mkdir -p $(dir $@)
-	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) -c $< -o $@
-
-$(FREEBSD_DIR)/genl_mock/client-legacy.o: adapters/freebsd/genl/uwifi_genl_client.c
+$(FREEBSD_DIR)/genl_mock/main-legacy.o: $(MOCK_DIR)/main.c \
+		adapters/freebsd/genl/uwifi_genl_client.h
 	@mkdir -p $(dir $@)
 	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) \
 		-DUWIFI_GENL_TEST_LEGACY_RECV=1 -c $< -o $@
 
-$(MOCK_FIXED): $(FREEBSD_DIR)/genl_mock/main.o \
+$(FREEBSD_DIR)/genl_mock/client-fixed.o: adapters/freebsd/genl/uwifi_genl_client.c \
+		adapters/freebsd/genl/uwifi_genl_client_internal.h
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) -c $< -o $@
+
+$(FREEBSD_DIR)/genl_mock/legacy_recv.o: $(MOCK_DIR)/legacy_recv.c \
+		adapters/freebsd/genl/uwifi_genl_client_internal.h
+	@mkdir -p $(dir $@)
+	$(FREEBSD_CC) $(MOCK_CPPFLAGS) $(MOCK_CFLAGS) -c $< -o $@
+
+$(MOCK_FIXED): $(FREEBSD_DIR)/genl_mock/main-fixed.o \
 		$(FREEBSD_DIR)/genl_mock/client-fixed.o
 	@mkdir -p $(dir $@)
 	$(FREEBSD_CC) $(MOCK_CFLAGS) -o $@ $^
 
-$(MOCK_LEGACY): $(FREEBSD_DIR)/genl_mock/main.o \
-		$(FREEBSD_DIR)/genl_mock/client-legacy.o
+$(MOCK_LEGACY): $(FREEBSD_DIR)/genl_mock/main-legacy.o \
+		$(FREEBSD_DIR)/genl_mock/client-fixed.o \
+		$(FREEBSD_DIR)/genl_mock/legacy_recv.o
 	@mkdir -p $(dir $@)
 	$(FREEBSD_CC) $(MOCK_CFLAGS) -o $@ $^

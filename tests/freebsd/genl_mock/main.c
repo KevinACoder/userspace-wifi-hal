@@ -34,6 +34,15 @@
 #include "uwifi_genl.h"
 #include "uwifi_genl_client.h"
 
+#ifdef UWIFI_GENL_TEST_LEGACY_RECV
+/*
+ * Pre-fix one-message-per-recv parser, linked only into the legacy variant.
+ * The product client has no such branch; see legacy_recv.c.
+ */
+int uwifi_genl_recv_legacy(struct uwifi_genl *g, struct uwifi_genl_event *ev,
+    int timeout_ms);
+#endif
+
 #define MOCK_VERSION	"1"
 
 static volatile sig_atomic_t g_stop;
@@ -420,7 +429,11 @@ main(int argc, char **argv)
 			g_stats_requested = 0;
 			dump_stats();
 		}
+#ifdef UWIFI_GENL_TEST_LEGACY_RECV
+		r = uwifi_genl_recv_legacy(g_genl, &ev, 100);
+#else
 		r = uwifi_genl_recv(g_genl, &ev, 100);
+#endif
 		if (r == 1) {
 			handle_event(&ev);
 			pace();

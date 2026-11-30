@@ -15,11 +15,13 @@ make -C ../../.. mock-freebsd
 
 Two binaries are produced:
 
-- `uwifi-genl-mock-fixed` — the current netlink client;
-- `uwifi-genl-mock-legacy` — the same main loop and client built with
-  `-DUWIFI_GENL_TEST_LEGACY_RECV`, which keeps the old one-message-per-recv
-  parser.  The two binaries differ only in the receive parser, so an A/B run
-  on the board isolates that change.
+- `uwifi-genl-mock-fixed` — the current netlink client (every message of a
+  recv batch is parsed);
+- `uwifi-genl-mock-legacy` — the same main loop and the same product client,
+  linked with `legacy_recv.c`, which keeps the old one-message-per-recv
+  parser behind `-DUWIFI_GENL_TEST_LEGACY_RECV`.  The two binaries differ only
+  in the receive parser, so an A/B run on the board isolates that change; the
+  product client has no test branch.
 
 This is a test fixture, not a product target.  It is built only on request
 (`make mock-freebsd`) and is not part of `make all`, `make hal` or

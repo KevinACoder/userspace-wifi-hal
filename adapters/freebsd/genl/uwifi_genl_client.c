@@ -9,36 +9,19 @@
  * kernel; the protocol constants live in uwifi_genl.h.
  */
 /*
- * The POSIX feature-test macro is set globally by the build; the FreeBSD
- * netlink constants (AF_NETLINK, sockaddr_nl) live behind __BSD_VISIBLE, so
- * unset it before the system headers for this file.
+ * The private header re-opens __BSD_VISIBLE (the build force-includes libc
+ * headers with -include before this file) and defines struct uwifi_genl, so
+ * it has to be the first include here.
  */
-#if defined(__FreeBSD__) && defined(_POSIX_C_SOURCE)
-#undef _POSIX_C_SOURCE
-#endif
-#if defined(__FreeBSD__)
-/*
- * The build force-includes libc headers with -include before this file, so
- * <sys/cdefs.h> already fixed __BSD_VISIBLE from the global POSIX macro;
- * re-open the BSD namespace for the netlink socket constants.
- */
-#undef __BSD_VISIBLE
-#define __BSD_VISIBLE 1
-#endif
-
-#include <sys/socket.h>
-#include <sys/types.h>
+#include "uwifi_genl_client_internal.h"
 
 #include <errno.h>
-#include <netlink/netlink.h>
-#include <netlink/netlink_generic.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "uwifi_genl.h"
-#include "uwifi_genl_client.h"
 
 #ifndef NLA_ALIGNTO
 #define NLA_ALIGNTO 4
@@ -60,26 +43,6 @@
 #ifndef GENL_HDRLEN
 #define GENL_HDRLEN ((int)NL_ITEM_ALIGN(sizeof(struct genlmsghdr)))
 #endif
-
-struct uwifi_genl {
-	int		fd;
-	uint16_t	family;
-	uint32_t	group;
-	uint32_t	seq;
-	/*
-	 * One recv(2) may return several netlink messages (netlink(4): "Each
-	 * send or recv system call may contain multiple messages").  Parse the
-	 * batch one message at a time and keep the unread part here: the old
-	 * code treated the whole datagram as a single message and silently
-	 * threw away every message after the first, which is how AUTH events
-	 * went missing while probe requests got through.
-	 */
-	uint8_t		buf[8192];
-	int		buf_len;	/* bytes in buf from the last recv */
-	int		buf_off;	/* next unparsed message offset */
-	int		buf_msgs;	/* messages counted in buf */
-	struct uwifi_genl_stats	stats;
-};
 
 static struct nlattr *
 attr_find(void *data, int len, uint16_t type)
@@ -401,8 +364,8 @@ uwifi_genl_tx_done(struct uwifi_genl *g, uint64_t cookie, int acked, int rc)
  * message is too short to carry a generic-netlink header.  Attribute parsing
  * tolerates missing attributes: the caller decides what a missing frame means.
  */
-static int
-parse_event(struct nlmsghdr *nh, struct uwifi_genl_event *ev)
+int
+uwifi_genl_parse_event(struct nlmsghdr *nh, struct uwifi_genl_event *ev)
 {
 	struct genlmsghdr *gh;
 	struct nlattr *a;
@@ -452,8 +415,8 @@ parse_event(struct nlmsghdr *nh, struct uwifi_genl_event *ev)
 	return (1);
 }
 
-static int
-count_batch(const struct uwifi_genl *g)
+int
+uwifi_genl_count_batch(const struct uwifi_genl *g)
 {
 	const struct nlmsghdr *nh;
 	int off = 0, n = 0, msg_len;
@@ -469,56 +432,6 @@ count_batch(const struct uwifi_genl *g)
 	}
 	return (n);
 }
-
-/*
- * Legacy single-message parser, built only for the hardware-independent A/B
- * fixture (-DUWIFI_GENL_TEST_LEGACY_RECV).  It reproduces the pre-fix
- * behaviour: one recv(2), parse the first nlmsghdr, discard the rest of the
- * datagram.  The product build never defines the macro.
- */
-#ifdef UWIFI_GENL_TEST_LEGACY_RECV
-static int
-uwifi_genl_recv_legacy(struct uwifi_genl *g, struct uwifi_genl_event *ev,
-    int timeout_ms)
-{
-	struct pollfd pfd;
-	struct nlmsghdr *nh;
-	ssize_t n;
-
-	pfd.fd = g->fd;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-	if (poll(&pfd, 1, timeout_ms) <= 0)
-		return (0);
-	n = recv(g->fd, g->buf, sizeof(g->buf), 0);
-	g->stats.recv_calls++;
-	if (n <= 0) {
-		if (n < 0 && errno == EINTR)
-			return (0);
-		g->stats.recv_err++;
-		return (n == 0 ? 0 : -errno);
-	}
-	g->buf_len = (int)n;
-	g->buf_off = (int)n;
-	g->buf_msgs = count_batch(g);
-	g->stats.recv_batches++;
-	if (g->buf_msgs > 1)
-		g->stats.multi_batches++;
-	if ((uint64_t)g->buf_msgs > g->stats.max_batch)
-		g->stats.max_batch = (uint64_t)g->buf_msgs;
-	nh = (struct nlmsghdr *)(void *)g->buf;
-	if (nh->nlmsg_type == NLMSG_ERROR || nh->nlmsg_type != g->family) {
-		g->stats.skipped++;
-		return (0);
-	}
-	if (parse_event(nh, ev) != 1) {
-		g->stats.parse_err++;
-		return (0);
-	}
-	g->stats.ev_recv++;
-	return (1);
-}
-#endif	/* UWIFI_GENL_TEST_LEGACY_RECV */
 
 static int
 uwifi_genl_recv_batched(struct uwifi_genl *g, struct uwifi_genl_event *ev,
@@ -568,7 +481,7 @@ uwifi_genl_recv_batched(struct uwifi_genl *g, struct uwifi_genl_event *ev,
 				g->stats.skipped++;
 				continue;
 			}
-			if (parse_event(nh, ev) != 1) {
+			if (uwifi_genl_parse_event(nh, ev) != 1) {
 				g->stats.parse_err++;
 				continue;
 			}
@@ -599,7 +512,7 @@ uwifi_genl_recv_batched(struct uwifi_genl *g, struct uwifi_genl_event *ev,
 		}
 		g->buf_len = (int)n;
 		g->buf_off = 0;
-		g->buf_msgs = count_batch(g);
+		g->buf_msgs = uwifi_genl_count_batch(g);
 		g->stats.recv_batches++;
 		if (g->buf_msgs > 1)
 			g->stats.multi_batches++;
@@ -612,11 +525,8 @@ int
 uwifi_genl_recv(struct uwifi_genl *g, struct uwifi_genl_event *ev,
     int timeout_ms)
 {
-#ifdef UWIFI_GENL_TEST_LEGACY_RECV
-	return (uwifi_genl_recv_legacy(g, ev, timeout_ms));
-#else
+
 	return (uwifi_genl_recv_batched(g, ev, timeout_ms));
-#endif
 }
 
 void
