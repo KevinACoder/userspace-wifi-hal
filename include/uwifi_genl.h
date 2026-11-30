@@ -16,24 +16,27 @@
  *       VIF_REMOVE
  *       START       the driver should start the HAL
  *       STOP
- *       BSS         association state/bssid changed
+ *       BSS         association state/bssid/aid changed
  *       STA_ADD/REMOVE  a station was associated/removed
  *
  *   user -> kernel (commands):
  *       ATTACH      the daemon is up and owns the radio (mac)
  *       DETACH
- *       RX          a received MPDU (frame, freq, rssi, rate)
+ *       RX          a received MPDU (frame, freq, rssi)
  *       TX_DONE     a transmitted frame completed (cookie, acked, rc)
- *       SCAN_DONE   the HAL finished the scan the kernel asked for
  *
  * All integers are little-endian on the wire (netlink attributes are
  * native-endian; both sides are arm64 here).
+ *
+ * The net80211 enum values carried in UWIFI_ATTR_VIF_TYPE / UWIFI_ATTR_STATE
+ * are part of this contract: the kernel sends its own enum values and the
+ * userspace side maps them through the UWIFI_VIF_* constants below.
  */
 #ifndef UWIFI_GENL_H
 #define UWIFI_GENL_H
 
 #define UWIFI_GENL_NAME		"uwifi"
-#define UWIFI_GENL_VERSION	1
+#define UWIFI_GENL_VERSION	2
 #define UWIFI_GENL_MCGRP	"events"
 
 enum uwifi_genl_cmd {
@@ -42,7 +45,6 @@ enum uwifi_genl_cmd {
 	UWIFI_CMD_DETACH,
 	UWIFI_CMD_RX,
 	UWIFI_CMD_TX_DONE,
-	UWIFI_CMD_SCAN_DONE,
 	__UWIFI_CMD_MAX,
 };
 #define UWIFI_CMD_MAX	(__UWIFI_CMD_MAX - 1)
@@ -65,6 +67,19 @@ enum uwifi_genl_evt {
 };
 #define UWIFI_EVT_MAX	(__UWIFI_EVT_MAX - 1)
 
+/*
+ * net80211 operation modes carried in UWIFI_ATTR_VIF_TYPE.  The values match
+ * the kernel's enum ieee80211_opmode; if_uwifi has a compile-time assertion
+ * for that, and the userspace side must not invent its own numbers.
+ */
+enum uwifi_vif_type {
+	UWIFI_VIF_IBSS		= 0,
+	UWIFI_VIF_STA		= 1,
+	UWIFI_VIF_HOSTAP	= 4,
+	UWIFI_VIF_MONITOR	= 5,
+	UWIFI_VIF_MBSS		= 6,
+};
+
 enum uwifi_genl_attr {
 	UWIFI_ATTR_UNSPEC,
 	UWIFI_ATTR_MAC,		/* 6 bytes */
@@ -72,14 +87,15 @@ enum uwifi_genl_attr {
 	UWIFI_ATTR_COOKIE,	/* u64 */
 	UWIFI_ATTR_FREQ,	/* u32 MHz */
 	UWIFI_ATTR_RSSI,	/* s8 dBm */
-	UWIFI_ATTR_RATE,	/* u16 0.5 Mbit/s */
+	UWIFI_ATTR_RATE,	/* u16 0.5 Mbit/s (net80211 ni_txrate.dot11rate) */
 	UWIFI_ATTR_ACKED,	/* u8 */
 	UWIFI_ATTR_RC,		/* s8 */
 	UWIFI_ATTR_FLAGS,	/* u32 */
 	UWIFI_ATTR_VIF_ID,	/* u8 */
-	UWIFI_ATTR_VIF_TYPE,	/* u8 IEEE80211_M_* */
+	UWIFI_ATTR_VIF_TYPE,	/* u8 enum uwifi_vif_type */
 	UWIFI_ATTR_BSSID,	/* 6 bytes */
 	UWIFI_ATTR_STATE,	/* u8 IEEE80211_S_* */
+	UWIFI_ATTR_AID,		/* u16 association id */
 	UWIFI_ATTR_DWELL,	/* u32 TU */
 	UWIFI_ATTR_SEQ,		/* u16 */
 	UWIFI_ATTR_NCHANS,	/* u8 */

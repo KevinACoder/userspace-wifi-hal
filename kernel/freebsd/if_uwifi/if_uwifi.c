@@ -20,6 +20,7 @@
  * No TAP, no LinuxKPI, no second wireless stack.
  */
 #include <sys/param.h>
+#include <machine/atomic.h>
 #include <sys/kernel.h>
 #include <sys/mbuf.h>
 #include <sys/module.h>
@@ -33,6 +34,7 @@
 #include <net/if.h>
 #include <net/if_media.h>
 #include <net/ethernet.h>
+#include <net/vnet.h>
 
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_ioctl.h>
@@ -46,6 +48,21 @@
 
 #define UWIFI_TXQ_MAX		128
 #define UWIFI_FRAME_MAX		2400
+
+/*
+ * The userspace side maps UWIFI_ATTR_VIF_TYPE through enum uwifi_vif_type;
+ * keep the shared numbers pinned to the net80211 operation modes.
+ */
+_Static_assert((unsigned int)IEEE80211_M_IBSS ==
+    (unsigned int)UWIFI_VIF_IBSS, "vif type IBSS");
+_Static_assert((unsigned int)IEEE80211_M_STA ==
+    (unsigned int)UWIFI_VIF_STA, "vif type STA");
+_Static_assert((unsigned int)IEEE80211_M_HOSTAP ==
+    (unsigned int)UWIFI_VIF_HOSTAP, "vif type HOSTAP");
+_Static_assert((unsigned int)IEEE80211_M_MONITOR ==
+    (unsigned int)UWIFI_VIF_MONITOR, "vif type MONITOR");
+_Static_assert((unsigned int)IEEE80211_M_MBSS ==
+    (unsigned int)UWIFI_VIF_MBSS, "vif type MBSS");
 
 struct uwifi_tx {
 	uint64_t		cookie;
@@ -83,6 +100,7 @@ struct uwifi_softc {
 	uint32_t		genl_group;
 	int			daemon_up;
 	int			running;
+	int			radio_up;
 	int			(*default_newstate)(struct ieee80211vap *,
 				    enum ieee80211_state, int);
 	uint8_t			mac[6];
@@ -93,6 +111,28 @@ struct uwifi_softc {
 	u_int			txdone_ok;
 	u_int			txdone_miss;
 	u_int			tx_reaped;
+	u_int			tx_reaped_mgmt;
+	u_int			tx_reaped_data;
+	/*
+	 * Event-delivery observability.  Every kernel->daemon event either
+	 * reaches the netlink writer (evt_*_ok) or fails at a named point; the
+	 * TX counters additionally separate "net80211 handed the frame to the
+	 * driver" (tx_mgmt_auth/assoc/probe, tx_data) from "the event was sent"
+	 * (evt_tx_ok/evt_tx_fail_*).  Without that split a lost AUTH cannot be
+	 * attributed to net80211, the netlink writer or the userspace receiver.
+	 */
+	u_int			evt_tx_ok;
+	u_int			evt_tx_fail_len;
+	u_int			evt_tx_fail_begin;
+	u_int			evt_tx_fail_alloc;
+	u_int			evt_tx_fail_send;
+	u_int			evt_other_ok;
+	u_int			evt_other_fail;
+	u_int			tx_mgmt_auth;
+	u_int			tx_mgmt_assoc;
+	u_int			tx_mgmt_probe;
+	u_int			tx_data;
+	u_int			tx_evt_fail;
 	int			detaching;
 	STAILQ_HEAD(, uwifi_rx)	rxq;
 	struct task		rx_task;
@@ -122,6 +162,34 @@ SYSCTL_UINT(_hw_uwifi, OID_AUTO, txdone_miss, CTLFLAG_RD,
     &uwifi_sc.txdone_miss, 0, "TX completions with no matching queue entry");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_reaped, CTLFLAG_RD, &uwifi_sc.tx_reaped,
     0, "TX entries completed by the lost-completion reaper");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_reaped_mgmt, CTLFLAG_RD,
+    &uwifi_sc.tx_reaped_mgmt, 0, "reaped management TX entries");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_reaped_data, CTLFLAG_RD,
+    &uwifi_sc.tx_reaped_data, 0, "reaped data TX entries");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, evt_tx_ok, CTLFLAG_RD, &uwifi_sc.evt_tx_ok,
+    0, "TX events handed to the netlink writer");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, evt_tx_fail_len, CTLFLAG_RD,
+    &uwifi_sc.evt_tx_fail_len, 0, "TX events dropped for an invalid length");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, evt_tx_fail_begin, CTLFLAG_RD,
+    &uwifi_sc.evt_tx_fail_begin, 0, "TX events dropped setting up the writer");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, evt_tx_fail_alloc, CTLFLAG_RD,
+    &uwifi_sc.evt_tx_fail_alloc, 0, "TX events dropped allocating the frame copy");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, evt_tx_fail_send, CTLFLAG_RD,
+    &uwifi_sc.evt_tx_fail_send, 0, "TX events dropped by the netlink group send");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, evt_other_ok, CTLFLAG_RD,
+    &uwifi_sc.evt_other_ok, 0, "non-TX events handed to the netlink writer");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, evt_other_fail, CTLFLAG_RD,
+    &uwifi_sc.evt_other_fail, 0, "non-TX events dropped before the netlink send");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_mgmt_auth, CTLFLAG_RD,
+    &uwifi_sc.tx_mgmt_auth, 0, "AUTH frames handed to the driver");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_mgmt_assoc, CTLFLAG_RD,
+    &uwifi_sc.tx_mgmt_assoc, 0, "ASSOC/REASSOC request frames handed to the driver");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_mgmt_probe, CTLFLAG_RD,
+    &uwifi_sc.tx_mgmt_probe, 0, "probe request frames handed to the driver");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_data, CTLFLAG_RD, &uwifi_sc.tx_data, 0,
+    "data frames handed to the driver");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_evt_fail, CTLFLAG_RD,
+    &uwifi_sc.tx_evt_fail, 0, "frames refused because the TX event could not be sent");
 
 static void uwifi_parent(struct ieee80211com *);
 static int uwifi_wme_update(struct ieee80211com *);
@@ -159,12 +227,18 @@ uwifi_evt_begin(struct uwifi_softc *sc, uint8_t cmd, struct nl_writer *nw,
 	    sc->genl_group, 0, false))
 		return (NULL);
 	if (!nlmsg_add(nw, 0, 0, sc->genl_family, 0, total)) {
+		/*
+		 * nlmsg_abort() only rewinds the writer; flush an empty writer
+		 * to release the buffer it allocated.  The old code leaked it.
+		 */
 		nlmsg_abort(nw);
+		(void)nlmsg_flush(nw);
 		return (NULL);
 	}
 	ghdr = nlmsg_reserve_data_raw(nw, GENL_HDRLEN);
 	if (ghdr == NULL) {
 		nlmsg_abort(nw);
+		(void)nlmsg_flush(nw);
 		return (NULL);
 	}
 	ghdr->cmd = cmd;
@@ -173,14 +247,49 @@ uwifi_evt_begin(struct uwifi_softc *sc, uint8_t cmd, struct nl_writer *nw,
 	return (nw);
 }
 
-static void
+static bool
 uwifi_evt_end(struct nl_writer *nw)
 {
-	nlmsg_end(nw);
-	nlmsg_flush(nw);
+	bool ok;
+
+	if (!nlmsg_end(nw)) {
+		/* Release the writer buffer; the message never completed. */
+		nlmsg_abort(nw);
+		(void)nlmsg_flush(nw);
+		return (false);
+	}
+	/*
+	 * The generic-netlink group send is vnet-scoped, and this driver's
+	 * events can be generated from net80211 taskqueue contexts that carry
+	 * no curvnet.  The pseudo device lives in the default vnet.
+	 */
+	CURVNET_SET(vnet0);
+	ok = nlmsg_flush(nw);
+	CURVNET_RESTORE();
+	return (ok);
 }
 
+/*
+ * Count one non-TX event.  These events do not carry a frame, so a loss is
+ * only observable: no retry is added here (the callers' behaviour must stay
+ * unchanged until the counters say where the loss happens).
+ */
 static void
+uwifi_evt_note(struct uwifi_softc *sc, bool ok)
+{
+	if (ok)
+		atomic_add_int(&sc->evt_other_ok, 1);
+	else
+		atomic_add_int(&sc->evt_other_fail, 1);
+}
+
+/*
+ * Queue a TX event.  Returns false when the event did not reach the netlink
+ * writer, so the caller can drop the txq entry and report ENOBUFS instead of
+ * pretending the frame went out.  The frame itself was already handed over by
+ * net80211, so the counters stay useful even when the send fails.
+ */
+static bool
 uwifi_evt_tx(struct uwifi_softc *sc, struct mbuf *m, uint64_t cookie,
     uint32_t flags, uint16_t rate, uint16_t seq)
 {
@@ -189,20 +298,24 @@ uwifi_evt_tx(struct uwifi_softc *sc, struct mbuf *m, uint64_t cookie,
 	uint32_t len = m->m_pkthdr.len;
 	uint32_t payload;
 	uint8_t *buf;
-	int error;
 
-	(void)error;
-	if (len > UWIFI_FRAME_MAX || len == 0)
-		return;
+	if (len > UWIFI_FRAME_MAX || len == 0) {
+		atomic_add_int(&sc->evt_tx_fail_len, 1);
+		return (false);
+	}
 	payload = 16 + len;	/* frame + cookie + flags + rate + seq */
 	w = uwifi_evt_begin(sc, UWIFI_EVT_TX, &nw,
 	    payload + 5 * (NLA_HDRLEN + 8));
-	if (w == NULL)
-		return;
+	if (w == NULL) {
+		atomic_add_int(&sc->evt_tx_fail_begin, 1);
+		return (false);
+	}
 	buf = malloc(len, M_TEMP, M_NOWAIT);
 	if (buf == NULL) {
 		nlmsg_abort(w);
-		return;
+		(void)nlmsg_flush(w);
+		atomic_add_int(&sc->evt_tx_fail_alloc, 1);
+		return (false);
 	}
 	m_copydata(m, 0, len, buf);
 	nlattr_add(w, UWIFI_ATTR_FRAME, len, buf);
@@ -211,7 +324,12 @@ uwifi_evt_tx(struct uwifi_softc *sc, struct mbuf *m, uint64_t cookie,
 	nlattr_add_u16(w, UWIFI_ATTR_RATE, rate);
 	nlattr_add_u16(w, UWIFI_ATTR_SEQ, seq);
 	free(buf, M_TEMP);
-	uwifi_evt_end(w);
+	if (!uwifi_evt_end(w)) {
+		atomic_add_int(&sc->evt_tx_fail_send, 1);
+		return (false);
+	}
+	atomic_add_int(&sc->evt_tx_ok, 1);
+	return (true);
 }
 
 static void
@@ -219,10 +337,12 @@ uwifi_evt_simple(struct uwifi_softc *sc, uint8_t cmd)
 {
 	struct nl_writer nw;
 	struct nl_writer *w;
+	bool ok = false;
 
 	w = uwifi_evt_begin(sc, cmd, &nw, 0);
 	if (w != NULL)
-		uwifi_evt_end(w);
+		ok = uwifi_evt_end(w);
+	uwifi_evt_note(sc, ok);
 }
 
 static void
@@ -231,14 +351,18 @@ uwifi_evt_channel(struct uwifi_softc *sc, uint8_t cmd, uint32_t freq,
 {
 	struct nl_writer nw;
 	struct nl_writer *w;
+	bool ok = false;
 
 	w = uwifi_evt_begin(sc, cmd, &nw, 8 + 2 * (NLA_HDRLEN + 8));
-	if (w == NULL)
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
 		return;
+	}
 	nlattr_add_u32(w, UWIFI_ATTR_FREQ, freq);
 	if (dwell != 0)
 		nlattr_add_u32(w, UWIFI_ATTR_DWELL, dwell);
-	uwifi_evt_end(w);
+	ok = uwifi_evt_end(w);
+	uwifi_evt_note(sc, ok);
 }
 
 static void
@@ -247,14 +371,18 @@ uwifi_evt_vif(struct uwifi_softc *sc, uint8_t cmd, uint8_t type,
 {
 	struct nl_writer nw;
 	struct nl_writer *w;
+	bool ok = false;
 
 	w = uwifi_evt_begin(sc, cmd, &nw, 8 + 2 * (NLA_HDRLEN + 8));
-	if (w == NULL)
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
 		return;
+	}
 	nlattr_add_u8(w, UWIFI_ATTR_VIF_TYPE, type);
 	if (cmd == UWIFI_EVT_VIF_ADD)
 		nlattr_add(w, UWIFI_ATTR_MAC, 6, mac);
-	uwifi_evt_end(w);
+	ok = uwifi_evt_end(w);
+	uwifi_evt_note(sc, ok);
 }
 
 static void
@@ -263,17 +391,25 @@ uwifi_evt_bss(struct uwifi_softc *sc, struct ieee80211vap *vap)
 	struct nl_writer nw;
 	struct nl_writer *w;
 	struct ieee80211_node *ni = vap->iv_bss;
+	bool ok = false;
 
-	if (ni == NULL)
+	if (ni == NULL) {
+		uwifi_evt_note(sc, false);
 		return;
+	}
 	w = uwifi_evt_begin(sc, UWIFI_EVT_BSS, &nw, 16 + 2 * (NLA_HDRLEN + 8));
-	if (w == NULL)
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
 		return;
+	}
 	nlattr_add(w, UWIFI_ATTR_BSSID, 6, ni->ni_bssid);
 	nlattr_add_u8(w, UWIFI_ATTR_STATE, (uint8_t)vap->iv_state);
+	nlattr_add_u16(w, UWIFI_ATTR_AID,
+	    (uint16_t)(ni->ni_associd & 0x3fff));
 	nlattr_add_u8(w, UWIFI_ATTR_VIF_ID, 0);
 	nlattr_add_u16(w, UWIFI_ATTR_SEQ, 0);
-	uwifi_evt_end(w);
+	ok = uwifi_evt_end(w);
+	uwifi_evt_note(sc, ok);
 }
 
 static void
@@ -281,15 +417,21 @@ uwifi_evt_sta(struct uwifi_softc *sc, uint8_t cmd, struct ieee80211_node *ni)
 {
 	struct nl_writer nw;
 	struct nl_writer *w;
+	bool ok = false;
 
-	if (ni == NULL)
+	if (ni == NULL) {
+		uwifi_evt_note(sc, false);
 		return;
+	}
 	w = uwifi_evt_begin(sc, cmd, &nw, 16 + 2 * (NLA_HDRLEN + 8));
-	if (w == NULL)
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
 		return;
+	}
 	nlattr_add(w, UWIFI_ATTR_MAC, 6, ni->ni_macaddr);
 	nlattr_add_u16(w, UWIFI_ATTR_RATE, 0);
-	uwifi_evt_end(w);
+	ok = uwifi_evt_end(w);
+	uwifi_evt_note(sc, ok);
 }
 
 /* ------------------------------------------------------------------ */
@@ -345,6 +487,36 @@ uwifi_tx_trace(struct uwifi_softc *sc, struct ieee80211_node *ni,
 	    stype, m->m_pkthdr.len, freq, (void *)ni, raw);
 }
 
+/*
+ * Count what net80211 is handing the driver.  This is the "before the bridge"
+ * side of the loss accounting: tx_mgmt_auth == 0 on a failed join means the
+ * AUTH never left net80211; tx_mgmt_auth > 0 and the daemon saw no AUTH
+ * isolates the loss to the netlink writer or the receiver.
+ */
+static void
+uwifi_tx_count_frame(struct uwifi_softc *sc, struct mbuf *m)
+{
+	const uint8_t *p;
+	uint8_t fc0, stype;
+
+	if (m->m_len < 1)
+		return;
+	p = mtod(m, const uint8_t *);
+	fc0 = p[0];
+	if ((fc0 & IEEE80211_FC0_TYPE_MASK) == IEEE80211_FC0_TYPE_MGT) {
+		stype = fc0 & IEEE80211_FC0_SUBTYPE_MASK;
+		if (stype == IEEE80211_FC0_SUBTYPE_AUTH)
+			atomic_add_int(&sc->tx_mgmt_auth, 1);
+		else if (stype == IEEE80211_FC0_SUBTYPE_ASSOC_REQ ||
+		    stype == IEEE80211_FC0_SUBTYPE_REASSOC_REQ)
+			atomic_add_int(&sc->tx_mgmt_assoc, 1);
+		else if (stype == IEEE80211_FC0_SUBTYPE_PROBE_REQ)
+			atomic_add_int(&sc->tx_mgmt_probe, 1);
+	} else if ((fc0 & IEEE80211_FC0_TYPE_MASK) ==
+	    IEEE80211_FC0_TYPE_DATA)
+		atomic_add_int(&sc->tx_data, 1);
+}
+
 static int
 uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
     struct mbuf *m, int raw)
@@ -353,6 +525,7 @@ uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
 	uint16_t rate = 0;
 	uint16_t seq = 0;
 	uint32_t flags = 0;
+	bool ok;
 
 	if (m->m_pkthdr.len < 24 || m->m_pkthdr.len > UWIFI_FRAME_MAX)
 		return (EMSGSIZE);
@@ -361,8 +534,9 @@ uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
 	 * then returned ENETDOWN when the daemon was gone, leaking the mbuf,
 	 * the node reference and a txq slot.
 	 */
-	if (!sc->daemon_up || sc->genl_family == 0)
+	if (!sc->daemon_up || !sc->radio_up || sc->genl_family == 0)
 		return (ENETDOWN);
+	uwifi_tx_count_frame(sc, m);
 	uwifi_tx_trace(sc, ni, m, raw);
 	mtx_lock(&sc->sc_mtx);
 	if (sc->ntx >= UWIFI_TXQ_MAX) {
@@ -396,7 +570,23 @@ uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
 		flags |= UWIFI_TX_F_MGMT;
 	if ((m->m_flags & M_TXCB) != 0 || raw)
 		flags |= UWIFI_TX_F_RAW;
-	uwifi_evt_tx(sc, m, tx->cookie, flags, rate, seq);
+	ok = uwifi_evt_tx(sc, m, tx->cookie, flags, rate, seq);
+	if (!ok) {
+		/*
+		 * The event never reached the writer.  Undo the queue entry and
+		 * report the failure to net80211: a frame it believes was sent
+		 * (and whose completion never arrives) is exactly the silent
+		 * A-class stall.  m/ni stay owned by the caller on error, per
+		 * the net80211 transmit contract (see uwifi_transmit()).
+		 */
+		mtx_lock(&sc->sc_mtx);
+		TAILQ_REMOVE(&sc->txq, tx, next);
+		sc->ntx--;
+		mtx_unlock(&sc->sc_mtx);
+		free(tx, M_TEMP);
+		atomic_add_int(&sc->tx_evt_fail, 1);
+		return (ENOBUFS);
+	}
 	return (0);
 }
 
@@ -528,6 +718,11 @@ uwifi_tx_reap(void *arg, int pending)
 		TAILQ_REMOVE(&sc->txq, tx, next);
 		sc->ntx--;
 		sc->tx_reaped++;
+		if (tx->m->m_len >= 1 &&
+		    (mtod(tx->m, const uint8_t *)[0] & 0x0c) == 0)
+			sc->tx_reaped_mgmt++;
+		else
+			sc->tx_reaped_data++;
 		TAILQ_INSERT_TAIL(&reap, tx, next);
 	}
 	mtx_unlock(&sc->sc_mtx);
@@ -696,8 +891,17 @@ uwifi_parent(struct ieee80211com *ic)
 	mtx_unlock(&sc->sc_mtx);
 	if (startall) {
 		uwifi_evt_simple(sc, UWIFI_EVT_START);
+		/*
+		 * The userspace radio is considered up from this point: START
+		 * was queued before net80211 starts the scan/join state
+		 * machine, so no frame is accepted while the HAL has not been
+		 * told to start.  This keeps the TX queue from filling with
+		 * frames whose completion can never arrive.
+		 */
+		sc->radio_up = 1;
 		ieee80211_start_all(ic);
 	} else if (ic->ic_nrunning == 0) {
+		sc->radio_up = 0;
 		uwifi_evt_simple(sc, UWIFI_EVT_STOP);
 	}
 }
@@ -887,8 +1091,10 @@ uwifi_genl_attach(struct nlmsghdr *hdr, struct nl_pstate *npt)
 			uwifi_evt_vif(sc, UWIFI_EVT_VIF_ADD,
 			    (uint8_t)vap->iv_opmode, vap->iv_myaddr);
 		}
-		if (sc->running)
+		if (sc->running) {
 			uwifi_evt_simple(sc, UWIFI_EVT_START);
+			sc->radio_up = 1;
+		}
 	}
 	return (0);
 }
@@ -902,6 +1108,7 @@ uwifi_genl_detach(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	(void)npt;
 	mtx_lock(&sc->sc_mtx);
 	sc->daemon_up = 0;
+	sc->radio_up = 0;
 	mtx_unlock(&sc->sc_mtx);
 	printf("uwifi: daemon detached\n");
 	return (0);
@@ -953,14 +1160,6 @@ uwifi_genl_tx_done(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	return (0);
 }
 
-static int
-uwifi_genl_scan_done(struct nlmsghdr *hdr, struct nl_pstate *npt)
-{
-	(void)hdr;
-	(void)npt;
-	return (0);
-}
-
 static const struct genl_cmd uwifi_cmds[] = {
 	{ .cmd_num = UWIFI_CMD_ATTACH, .cmd_name = "attach",
 	  .cmd_cb = uwifi_genl_attach },
@@ -970,8 +1169,6 @@ static const struct genl_cmd uwifi_cmds[] = {
 	  .cmd_cb = uwifi_genl_rx },
 	{ .cmd_num = UWIFI_CMD_TX_DONE, .cmd_name = "tx_done",
 	  .cmd_cb = uwifi_genl_tx_done },
-	{ .cmd_num = UWIFI_CMD_SCAN_DONE, .cmd_name = "scan_done",
-	  .cmd_cb = uwifi_genl_scan_done },
 };
 
 static int
@@ -1127,6 +1324,6 @@ static moduledata_t uwifi_mod = {
 };
 
 DECLARE_MODULE(uwifi, uwifi_mod, SI_SUB_PSEUDO, SI_ORDER_ANY);
-MODULE_VERSION(uwifi, 1);
+MODULE_VERSION(uwifi, 2);
 MODULE_DEPEND(uwifi, wlan, 1, 1, 1);
 MODULE_DEPEND(uwifi, netlink, 1, 1, 1);

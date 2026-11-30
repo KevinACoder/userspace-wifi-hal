@@ -54,7 +54,7 @@ directions must be safe from more than one thread; callbacks must not sleep.
 | Adapter | Platform | Wireless stack | Network stack | License | Role |
 |---|---|---|---|---|---|
 | `adapters/linux/hwsim` | Linux | kernel mac80211 via `mac80211_hwsim` | kernel | GPL-2.0, dev only | development and reference |
-| `adapters/freebsd/if_uwifi` + `genl` | FreeBSD | kernel net80211 | kernel | BSD-3 | product |
+| `kernel/freebsd/if_uwifi` + `adapters/freebsd/genl` | FreeBSD | kernel net80211 | kernel | BSD-3 | product |
 | `adapters/freebsd/userspace-net80211` | FreeBSD | userspace net80211 port | kernel via TAP | BSD-3 | laboratory fallback only |
 
 The Linux adapter is GPL because the `mac80211_hwsim` UAPI and the kernel

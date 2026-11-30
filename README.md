@@ -25,10 +25,12 @@ Target hardware for the first port: Realtek RTL8821CU (`0bda:c820`), 1T1R
 
 ## Status
 
-This repository is at the bring-up stage.  The seam definitions and host
-contract tests are in place; the HAL import, the POSIX port and the two stack
-adapters are being developed.  See `docs/GATES.md` for the acceptance gates;
-nothing in this repository is claimed working until its gate has evidence.
+The FreeBSD product path is functional on the RTL8821CU: the kernel bridge is
+built from `kernel/freebsd/if_uwifi/` as a loadable module, and cold-boot WPA2
+association, DHCP and a ping data path have passed repeated clean boots on
+RK3568.  The Linux `mac80211_hwsim` adapter remains the hardware-independent
+development path.  See `docs/GATES.md` for the acceptance gates and
+`kernel/freebsd/if_uwifi/README.md` for build/load instructions.
 
 ## Build
 
@@ -39,8 +41,9 @@ make check-license         # GPL is allowed only under adapters/linux/
 make check-public-language # no internal stage codes, private paths or lab data
 ```
 
-The Linux and FreeBSD HAL builds are added as the port lands
-(`make linux-aarch64`, `make linux-hwsim`, `make freebsd-aarch64`).
+The Linux and FreeBSD HAL builds are `make linux-aarch64`,
+`make linux-hwsim` and `make freebsd-aarch64`; `make mock-freebsd` builds the
+protocol mock used by the hardware-independent tests.
 
 ## Layout
 
@@ -49,8 +52,9 @@ components/uwifi-port/     public seam headers (os, usb, stack)
 components/uwifi-hal/      chip HAL: rtw88 import, LinuxKPI-compatible OS layer,
                            POSIX port, HAL/stack glue
 adapters/linux/hwsim/      GPL-2.0 development-only mac80211_hwsim medium
+kernel/freebsd/if_uwifi/   net80211 kernel bridge as a loadable module (BSD-3)
+include/uwifi_genl.h       kernel/userspace generic-netlink protocol header
 adapters/freebsd/genl/     userspace side of the if_uwifi frame tunnel
-adapters/freebsd/if_uwifi/ net80211 kernel bridge (BSD-3)
 apps/uwifi-hald/           HAL + adapter daemon
 tests/host/                host contract tests
 docs/                      architecture, gates, patch policy, board notes

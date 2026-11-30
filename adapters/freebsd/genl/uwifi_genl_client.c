@@ -383,7 +383,7 @@ uwifi_genl_detach(struct uwifi_genl *g)
 
 int
 uwifi_genl_rx(struct uwifi_genl *g, const void *frame, size_t len,
-    int8_t rssi, uint32_t freq, uint16_t rate)
+    int8_t rssi, uint32_t freq)
 {
 	return (genl_send(g, UWIFI_CMD_RX, frame, len, 0, 0, 0, NULL,
 	    rssi, freq));
@@ -394,12 +394,6 @@ uwifi_genl_tx_done(struct uwifi_genl *g, uint64_t cookie, int acked, int rc)
 {
 	return (genl_send(g, UWIFI_CMD_TX_DONE, NULL, 0, cookie, acked, rc,
 	    NULL, 0, 0));
-}
-
-int
-uwifi_genl_scan_done(struct uwifi_genl *g)
-{
-	return (genl_send(g, UWIFI_CMD_SCAN_DONE, NULL, 0, 0, 0, 0, NULL, 0, 0));
 }
 
 /*
@@ -446,6 +440,9 @@ parse_event(struct nlmsghdr *nh, struct uwifi_genl_event *ev)
 	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_STATE);
 	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 1)
 		ev->state = *(uint8_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_AID);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
+		ev->aid = *(uint16_t *)UWIFI_NLA_DATA(a);
 	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_MAC);
 	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 6)
 		memcpy(ev->mac, UWIFI_NLA_DATA(a), 6);

@@ -193,7 +193,7 @@ inject_beacon(void)
 		 * there and made every scan entry fail MATCH_RSSI.  A strong
 		 * test value (10 dBm) keeps the fake BSS selectable.
 		 */
-		if (uwifi_genl_rx(g_genl, frame, len, 20, g_beacon_freq, 0) != 0)
+		if (uwifi_genl_rx(g_genl, frame, len, 20, g_beacon_freq) != 0)
 			g_stats.command_err++;
 	}
 }
@@ -252,8 +252,6 @@ handle_event(struct uwifi_genl_event *ev)
 		break;
 	case UWIFI_EVT_SCAN_END:
 		g_stats.scan_end++;
-		if (uwifi_genl_scan_done(g_genl) != 0)
-			g_stats.command_err++;
 		break;
 	case UWIFI_EVT_SCAN_CHAN:
 	case UWIFI_EVT_SET_CHANNEL:

@@ -117,7 +117,7 @@ FREEBSD_SRCS := $(HAL_CORE_SRCS) $(APPDIR)/main.c $(APPDIR)/daemon.c \
 	adapters/freebsd/genl/uwifi_genl_client.c \
 	adapters/freebsd/genl/uwifi_genl_bridge.c
 FREEBSD_OBJS := $(patsubst %.c,$(FREEBSD_DIR)/%.o,$(FREEBSD_SRCS))
-FREEBSD_CPPFLAGS := -I$(FREEBSD_SHIM) -Iadapters/freebsd/genl $(HAL_CPPFLAGS)
+FREEBSD_CPPFLAGS := -I$(FREEBSD_SHIM) -Iinclude -Iadapters/freebsd/genl $(HAL_CPPFLAGS)
 FREEBSD_CFLAGS := $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 		  -fuse-ld=lld -B$(FREEBSD_LLVM) -static -pthread \
 		  -include stdlib.h -include string.h -include stdio.h \
@@ -133,7 +133,7 @@ FREEBSD_LIBS := -L$(FREEBSD_SYSROOT)/usr/lib -lusb -lpthread -lrt -lm
 MOCK_DIR	:= tests/freebsd/genl_mock
 MOCK_FIXED	:= $(FREEBSD_DIR)/genl_mock/uwifi-genl-mock-fixed
 MOCK_LEGACY	:= $(FREEBSD_DIR)/genl_mock/uwifi-genl-mock-legacy
-MOCK_CPPFLAGS	:= -Iadapters/freebsd/genl -I$(FREEBSD_SHIM)
+MOCK_CPPFLAGS	:= -Iinclude -Iadapters/freebsd/genl -I$(FREEBSD_SHIM)
 MOCK_CFLAGS	:= $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 		   -fuse-ld=lld -B$(FREEBSD_LLVM) -static \
 		   -include stdlib.h -include string.h -include stdio.h \

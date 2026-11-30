@@ -21,7 +21,7 @@ struct uwifi_bridge_stats {
 	uint64_t	tx_other_mgmt;
 	uint64_t	tx_bad;
 	uint64_t	tx_alloc_fail;
-	uint64_t	txmap_full;
+	uint64_t	drain_budget_hit;
 	uint64_t	tx_to_driver;
 	uint64_t	txdone;
 	uint64_t	txdone_miss;

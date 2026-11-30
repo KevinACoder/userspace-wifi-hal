@@ -35,6 +35,7 @@ struct uwifi_genl_event {
 	uint32_t	flags;
 	uint32_t	dwell;
 	uint16_t	rate;
+	uint16_t	aid;
 	uint8_t		vif_type;
 	uint8_t		state;
 	uint8_t		mac[6];
@@ -51,10 +52,9 @@ void uwifi_genl_get_stats(const struct uwifi_genl *g,
 int uwifi_genl_attach(struct uwifi_genl *g, const uint8_t mac[6]);
 int uwifi_genl_detach(struct uwifi_genl *g);
 int uwifi_genl_rx(struct uwifi_genl *g, const void *frame, size_t len,
-    int8_t rssi, uint32_t freq, uint16_t rate);
+    int8_t rssi, uint32_t freq);
 int uwifi_genl_tx_done(struct uwifi_genl *g, uint64_t cookie, int acked,
     int rc);
-int uwifi_genl_scan_done(struct uwifi_genl *g);
 
 /* 1 = an event, 0 = timeout, -errno = error.  The event's `frame` points into
  * the client's receive buffer and is valid until the next call. */

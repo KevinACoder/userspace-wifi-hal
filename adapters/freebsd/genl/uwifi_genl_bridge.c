@@ -27,25 +27,40 @@
 #include "uwifi_genl_client.h"
 #include "uwifi_genl_bridge.h"
 
-#define UWIFI_TXMAP_MAX		128
-#define UWIFI_TXMAP_STALE_MS	3000
-
-struct uwifi_txmap {
-	const struct sk_buff	*skb;
-	uint64_t		cookie;
-	uint64_t		stamp;		/* CLOCK_MONOTONIC ms */
+/*
+ * Per-frame bridge cookie.  The kernel assigns a 64-bit cookie to every TX
+ * event and the HAL's tx_complete callback gets the same skb back, so the
+ * cookie travels in the skb control block instead of a side table.  The area
+ * after struct ieee80211_tx_info is unused by the mac80211 substitute and by
+ * rtw88; the static assertion keeps it inside skb->cb.
+ */
+struct uwifi_bridge_cb {
+	uint64_t	cookie;
+	uint32_t	magic;
 };
+
+#define UWIFI_BRIDGE_CB_MAGIC	0x57554649u	/* "WUFI" */
+
+static inline struct uwifi_bridge_cb *
+uwifi_bridge_cb(struct sk_buff *skb)
+{
+	return ((struct uwifi_bridge_cb *)(void *)
+	    ((char *)skb->cb + sizeof(struct ieee80211_tx_info)));
+}
+
+_Static_assert(sizeof(struct ieee80211_tx_info) +
+    sizeof(struct uwifi_bridge_cb) <= sizeof(((struct sk_buff *)0)->cb),
+    "uwifi bridge cookie must fit in skb->cb");
 
 struct uwifi_bridge {
 	struct uwifi_genl	*genl;
 	struct ieee80211_hw	*hw;
 	struct ieee80211_vif	*vif;
 	struct ieee80211_sta	*sta;
-	pthread_mutex_t		lock;
-	struct uwifi_txmap	txmap[UWIFI_TXMAP_MAX];
 	struct uwifi_bridge_stats stats;
 	int			started;
 	int			stop;
+	int			debug;
 };
 
 static struct uwifi_bridge g_bridge;
@@ -60,88 +75,19 @@ stat_inc(uint64_t *counter)
 	__atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
 }
 
-static uint64_t
-now_ms(void)
-{
-	struct timespec ts;
-
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
-}
-
-/*
- * Remember which kernel cookie a skb belongs to so the HAL's tx_complete
- * callback can tell the kernel which frame completed.  The table used to
- * silently drop the mapping when full; the kernel then never got a TX_DONE
- * for that frame and leaked its txq entry.  UWFI_TXQ_MAX lost completions
- * later made the driver reject every TX (auth frames included), which is how
- * the intermittent association stall looked.  Never drop silently: either
- * reuse a stale slot (the HAL will never complete a frame this old) or
- * report the failure so the caller can complete the frame immediately.
- */
-static int
-txmap_add(const struct sk_buff *skb, uint64_t cookie)
-{
-	uint64_t now = now_ms();
-	int i, stale = -1;
-
-	pthread_mutex_lock(&g_bridge.lock);
-	for (i = 0; i < UWIFI_TXMAP_MAX; i++) {
-		if (g_bridge.txmap[i].skb == NULL) {
-			g_bridge.txmap[i].skb = skb;
-			g_bridge.txmap[i].cookie = cookie;
-			g_bridge.txmap[i].stamp = now;
-			pthread_mutex_unlock(&g_bridge.lock);
-			return (1);
-		}
-		if (stale < 0 &&
-		    now - g_bridge.txmap[i].stamp > UWIFI_TXMAP_STALE_MS)
-			stale = i;
-	}
-	if (stale >= 0) {
-		g_bridge.txmap[stale].skb = skb;
-		g_bridge.txmap[stale].cookie = cookie;
-		g_bridge.txmap[stale].stamp = now;
-		pthread_mutex_unlock(&g_bridge.lock);
-		return (1);
-	}
-	pthread_mutex_unlock(&g_bridge.lock);
-	return (0);
-}
-
-static uint64_t
-txmap_take(const struct sk_buff *skb)
-{
-	uint64_t cookie = 0;
-	int i;
-
-	pthread_mutex_lock(&g_bridge.lock);
-	for (i = 0; i < UWIFI_TXMAP_MAX; i++) {
-		if (g_bridge.txmap[i].skb == skb) {
-			cookie = g_bridge.txmap[i].cookie;
-			g_bridge.txmap[i].skb = NULL;
-			g_bridge.txmap[i].cookie = 0;
-			g_bridge.txmap[i].stamp = 0;
-			break;
-		}
-	}
-	pthread_mutex_unlock(&g_bridge.lock);
-	return (cookie);
-}
-
 static uint8_t
 map_iftype(uint8_t vif_type)
 {
 	switch (vif_type) {
-	case 0: /* IEEE80211_M_IBSS */
+	case UWIFI_VIF_IBSS:
 		return (NL80211_IFTYPE_ADHOC);
-	case 1: /* IEEE80211_M_STA */
+	case UWIFI_VIF_STA:
 		return (NL80211_IFTYPE_STATION);
-	case 4: /* IEEE80211_M_HOSTAP */
+	case UWIFI_VIF_HOSTAP:
 		return (NL80211_IFTYPE_AP);
-	case 5: /* IEEE80211_M_MONITOR */
+	case UWIFI_VIF_MONITOR:
 		return (NL80211_IFTYPE_MONITOR);
-	case 6: /* IEEE80211_M_MBSS */
+	case UWIFI_VIF_MBSS:
 		return (NL80211_IFTYPE_MESH_POINT);
 	default:
 		return (NL80211_IFTYPE_STATION);
@@ -195,25 +141,30 @@ bridge_rx(struct ieee80211_hw *hw, struct ieee80211_rx_status *rs,
 	if (g_bridge.genl == NULL || rs == NULL || skb == NULL)
 		return;
 	stat_inc(&g_bridge.stats.rx_ev);
-	if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+	if (g_bridge.debug)
 		fprintf(stderr, "bridge: RX len=%u freq=%u signal=%d\n",
 		    skb->len, rs->freq, rs->signal);
 	uwifi_genl_rx(g_bridge.genl, skb->data, skb->len, (int8_t)rs->signal,
-	    rs->freq, (uint16_t)rs->rate_idx);
+	    rs->freq);
 }
 
 static void
 bridge_tx_complete(struct ieee80211_hw *hw, struct sk_buff *skb)
 {
-	uint64_t cookie;
+	struct uwifi_bridge_cb *cb;
+	uint64_t cookie = 0;
 
 	(void)hw;
 	if (g_bridge.genl == NULL || skb == NULL)
 		return;
-	cookie = txmap_take(skb);
-	if (cookie == 0) {
+	cb = uwifi_bridge_cb(skb);
+	if (cb->magic == UWIFI_BRIDGE_CB_MAGIC) {
+		cookie = cb->cookie;
+		cb->magic = 0;
+		cb->cookie = 0;
+	} else {
 		stat_inc(&g_bridge.stats.txdone_miss);
-		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+		if (g_bridge.debug)
 			fprintf(stderr,
 			    "bridge: TXDONE-MISS (no cookie for skb)\n");
 	}
@@ -221,20 +172,11 @@ bridge_tx_complete(struct ieee80211_hw *hw, struct sk_buff *skb)
 	uwifi_genl_tx_done(g_bridge.genl, cookie, 1, 0);
 }
 
-static void
-bridge_scan_complete(struct ieee80211_hw *hw)
-{
-	(void)hw;
-	if (g_bridge.genl != NULL)
-		uwifi_genl_scan_done(g_bridge.genl);
-}
-
 static const struct lkpi80211_bridge_ops uwifi_bridge_ops = {
 	.attach = bridge_attach,
 	.detach = bridge_detach,
 	.rx = bridge_rx,
 	.tx_complete = bridge_tx_complete,
-	.scan_complete = bridge_scan_complete,
 };
 
 /*
@@ -267,6 +209,27 @@ bridge_tx_ccmp(const uint8_t *frame, size_t len, int *keyid, uint64_t *pn)
 	      ((uint64_t)frame[hdrlen + 5] << 24) |
 	      ((uint64_t)frame[hdrlen + 6] << 32) |
 	      ((uint64_t)frame[hdrlen + 7] << 40);
+}
+
+/*
+ * net80211 carries the rate as ni_txrate.dot11rate: the low 7 bits are the
+ * rate in 500 kbit/s units.  The HAL rate table's first 12 entries are the
+ * legacy CCK/OFDM rates in kbit/s, in the same order as the net80211 codes.
+ */
+static uint8_t
+rate_idx_from_dot11(uint16_t dot11rate)
+{
+	static const uint16_t legacy[12] = {
+		1000, 2000, 5500, 11000,
+		6000, 9000, 12000, 18000, 24000, 36000, 48000, 54000
+	};
+	uint16_t kbps = (uint16_t)((dot11rate & 0x7f) * 500);
+	int i;
+
+	for (i = 0; i < (int)(sizeof(legacy) / sizeof(legacy[0])); i++)
+		if (legacy[i] == kbps)
+			return ((uint8_t)i);
+	return (0);
 }
 
 static void
@@ -321,10 +284,12 @@ bridge_tx(struct uwifi_genl_event *ev)
 	memcpy(skb->data, ev->frame, ev->frame_len);
 	info = IEEE80211_SKB_CB(skb);
 	memset(info, 0, sizeof(*info));
-	info->control.rates[0].idx = 0;	/* 1 Mbit/s basic rate */
+	info->control.rates[0].idx = rate_idx_from_dot11(ev->rate);
 	info->control.rates[0].count = 1;
 	info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
-	if (getenv("UWIFI_BRIDGE_DEBUG") != NULL) {
+	uwifi_bridge_cb(skb)->cookie = ev->cookie;
+	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
+	if (g_bridge.debug) {
 		bridge_tx_ccmp(ev->frame, ev->frame_len, &ccmp_keyid,
 		    &ccmp_pn);
 		fprintf(stderr,
@@ -340,16 +305,6 @@ bridge_tx(struct uwifi_genl_event *ev)
 		    (unsigned)(skb->data[0] & 0x0c),
 		    (unsigned)skb->data[0], (unsigned)skb->data[1],
 		    ccmp_keyid, (unsigned long long)ccmp_pn);
-	}
-	if (!txmap_add(skb, ev->cookie)) {
-		stat_inc(&g_bridge.stats.txmap_full);
-		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
-			fprintf(stderr, "bridge: TXMAP-FULL cookie=%llu len=%u\n",
-			    (unsigned long long)ev->cookie,
-			    (unsigned)ev->frame_len);
-		uwifi_genl_tx_done(g_bridge.genl, ev->cookie, 0, ENOSPC);
-		kfree_skb(skb);
-		return;
 	}
 	stat_inc(&g_bridge.stats.tx_to_driver);
 	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif, g_bridge.sta, skb);
@@ -371,7 +326,8 @@ bridge_bss(struct uwifi_genl_event *ev)
 		changed |= BSS_CHANGED_BSSID;
 	}
 	vif->cfg.assoc = (ev->state == 5 /* IEEE80211_S_RUN */);
-	vif->cfg.aid = 1;
+	if (ev->aid != 0)
+		vif->cfg.aid = ev->aid;
 	changed |= BSS_CHANGED_ASSOC;
 	lkpi80211_drv_bss_changed(g_bridge.hw, vif, changed);
 }
@@ -392,7 +348,7 @@ bridge_handle(struct uwifi_genl_event *ev)
 		uint8_t ch = 0;
 
 		stat_inc(&g_bridge.stats.set_channel);
-		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+		if (g_bridge.debug)
 			fprintf(stderr, "bridge: CHAN freq=%u\n", ev->freq);
 		if (ev->freq >= 2412 && ev->freq <= 2472)
 			ch = (uint8_t)((ev->freq - 2407) / 5);
@@ -406,7 +362,7 @@ bridge_handle(struct uwifi_genl_event *ev)
 		break;
 	case UWIFI_EVT_VIF_ADD:
 		stat_inc(&g_bridge.stats.vif_add);
-		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+		if (g_bridge.debug)
 			fprintf(stderr, "bridge: VIF_ADD type=%u\n",
 			    ev->vif_type);
 		g_bridge.vif = lkpi80211_drv_vif_add(g_bridge.hw,
@@ -420,7 +376,7 @@ bridge_handle(struct uwifi_genl_event *ev)
 		break;
 	case UWIFI_EVT_START:
 		stat_inc(&g_bridge.stats.start);
-		if (getenv("UWIFI_BRIDGE_DEBUG") != NULL)
+		if (g_bridge.debug)
 			fprintf(stderr, "bridge: START\n");
 		if (!g_bridge.started) {
 			if (lkpi80211_drv_start(g_bridge.hw) == 0)
@@ -460,7 +416,7 @@ int
 uwifi_genl_bridge_register(void)
 {
 	memset(&g_bridge, 0, sizeof(g_bridge));
-	pthread_mutex_init(&g_bridge.lock, NULL);
+	g_bridge.debug = getenv("UWIFI_BRIDGE_DEBUG") != NULL;
 	lkpi80211_bridge_register(&uwifi_bridge_ops, NULL);
 	return (0);
 }
@@ -479,16 +435,25 @@ uwifi_genl_bridge_poll(int timeout_ms)
 		if (r == 1) {
 			bridge_handle(&ev);
 			n++;
-			/* Drain the rest of the burst without sleeping: the
+			/*
+			 * Drain the rest of the burst without sleeping: the
 			 * kernel drops events when this socket's receive
 			 * buffer is full (see the SO_RCVBUF note in the
-			 * client). */
-			while (n < 64 &&
+			 * client).  The budget only bounds one loop iteration;
+			 * a run that hits it is counted, not silently lost.
+			 */
+			while (n < 1024 &&
 			    uwifi_genl_recv(g_bridge.genl, &ev, 0) == 1) {
 				bridge_handle(&ev);
 				n++;
 			}
-		} else if (r < 0 && getenv("UWIFI_BRIDGE_DEBUG") != NULL) {
+			if (n == 1024) {
+				stat_inc(&g_bridge.stats.drain_budget_hit);
+				if (g_bridge.debug)
+					fprintf(stderr,
+					    "bridge: drain budget hit\n");
+			}
+		} else if (r < 0 && g_bridge.debug) {
 			fprintf(stderr, "bridge: recv error %d\n", r);
 		}
 	}
@@ -508,8 +473,9 @@ uwifi_genl_bridge_dump_stats(void)
 	    "bridge-stats: ev_recv=%llu parse_err=%llu recv_err=%llu "
 	    "skipped=%llu batches=%llu multi_batches=%llu max_batch=%llu "
 	    "rcvbuf=%d tx_ev=%llu auth=%llu assoc=%llu probe=%llu data=%llu "
-	    "other_mgmt=%llu tx_bad=%llu tx_alloc_fail=%llu txmap_full=%llu "
-	    "tx_to_driver=%llu txdone=%llu txdone_miss=%llu rx_ev=%llu "
+	    "other_mgmt=%llu tx_bad=%llu tx_alloc_fail=%llu "
+	    "drain_budget_hit=%llu tx_to_driver=%llu txdone=%llu "
+	    "txdone_miss=%llu rx_ev=%llu "
 	    "scan_start=%llu scan_end=%llu set_channel=%llu vif_add=%llu "
 	    "start=%llu bss=%llu sta_add=%llu\n",
 	    (unsigned long long)cs.ev_recv,
@@ -522,7 +488,8 @@ uwifi_genl_bridge_dump_stats(void)
 	    cs.rcvbuf,
 	    SL(tx_ev), SL(tx_auth), SL(tx_assoc), SL(tx_probe), SL(tx_data),
 	    SL(tx_other_mgmt), SL(tx_bad), SL(tx_alloc_fail),
-	    SL(txmap_full), SL(tx_to_driver), SL(txdone), SL(txdone_miss),
+	    SL(drain_budget_hit), SL(tx_to_driver), SL(txdone),
+	    SL(txdone_miss),
 	    SL(rx_ev), SL(scan_start), SL(scan_end), SL(set_channel),
 	    SL(vif_add), SL(start), SL(bss), SL(sta_add));
 #undef	SL
