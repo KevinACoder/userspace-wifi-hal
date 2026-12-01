@@ -454,6 +454,22 @@ void rtw_tx_pkt_info_update(struct rtw_dev *rtwdev,
 	pkt_info->qsel = skb->priority;
 	pkt_info->ls = true;
 
+	if (rtw_tx_rate_log > 0 && ieee80211_is_data(fc)) {
+		u16 etype = 0;
+		unsigned int hlen = ieee80211_hdrlen(fc);
+		const u8 *p = skb->data;
+
+		if (skb->len >= hlen + 8)
+			etype = (u16)((p[hlen + 6] << 8) | p[hlen + 7]);
+		rtw_tx_rate_log--;
+		rtw_info(rtwdev,
+		    "tx data rate=%u rate_id=%u mac_id=%u bmc=%u len=%u "
+		    "fc=0x%04x ethertype=0x%04x\n",
+		    pkt_info->rate, pkt_info->rate_id, pkt_info->mac_id,
+		    (unsigned)bmc, pkt_info->tx_pkt_size, (unsigned)fc,
+		    (unsigned)etype);
+	}
+
 	/* maybe merge with tx status ? */
 	rtw_tx_stats(rtwdev, vif, skb);
 }

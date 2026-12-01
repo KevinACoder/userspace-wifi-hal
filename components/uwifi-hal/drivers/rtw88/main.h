@@ -59,6 +59,7 @@ struct rtw_debugfs;
  * do not change the product path.
  */
 extern bool rtw_debug_verbose;
+extern int rtw_tx_rate_log;
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate);
 
 /* Firmware-reported transmit state, for the board A/B: the RA-chosen rate

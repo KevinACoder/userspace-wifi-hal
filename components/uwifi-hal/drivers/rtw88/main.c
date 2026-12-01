@@ -26,6 +26,11 @@ EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
 bool rtw_bf_support = true;
 unsigned int rtw_debug_mask;
 bool rtw_debug_verbose;
+/* Port diagnostic (UWIFI_HWSIM_TX_RATE_LOG=<n>): print the descriptor
+ * rate/rate_id/mac_id of the next n data frames.  Off by default; it is
+ * what separates "the AP sends at the fallback rate" from "the rate is
+ * right and something else is the limit". */
+int rtw_tx_rate_log;
 
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate)
 {
