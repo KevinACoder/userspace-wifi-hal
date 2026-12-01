@@ -401,8 +401,21 @@ uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
 	m->hw = hw;
 	memcpy(m->mac, mac, 6);
 	if (m->vif == NULL) {
-		m->vif = lkpi80211_drv_vif_add(hw, NL80211_IFTYPE_STATION,
-		    m->mac);
+		/*
+		 * The kernel's mac80211 owns the real interface and its type;
+		 * this substitute vif only programs the chip's port.  The
+		 * access-point role needs the chip in its AP port mode
+		 * (RTW_NET_AP_MODE: the receive filter and the ACK behaviour
+		 * differ from the station port), so the test harness selects it
+		 * with UWIFI_HWSIM_AP_VIF=1 before the radio is created.  The
+		 * station role stays the default: that is the interface the
+		 * earlier radio gate was proven with.
+		 */
+		u8 vif_type = NL80211_IFTYPE_STATION;
+
+		if (getenv("UWIFI_HWSIM_AP_VIF") != NULL)
+			vif_type = NL80211_IFTYPE_AP;
+		m->vif = lkpi80211_drv_vif_add(hw, vif_type, m->mac);
 		if (m->vif == NULL)
 			return -EIO;
 	}
