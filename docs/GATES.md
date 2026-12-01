@@ -89,6 +89,28 @@ Platform: RK3568 board running FreeBSD, RTL8821CU adapter, access point on a
   gate, plus the access point's own `iw dev` view of the channel.
 - Throughput on this band is reported, not gated.
 
+## Access point gate
+
+Platform: RK3568 board, HAL radio acting as a 2.4 GHz access point (20 MHz, one
+client), host machine as the station client.  This is a test capability: the
+access-point code path is reachable only from test images and test launch
+parameters, never from a product configuration.
+
+- The interface is in access-point mode and the access point daemon reports the
+  interface enabled.
+- A client associates and `ping` to the board returns 20/20, first with an open
+  network and then with WPA2-PSK/CCMP.
+- Beacons are visible on the air at a 100 ms interval (100 ± 10 ms measured on a
+  monitor interface) with the expected SSID.
+- Throughput in the access-point-to-client direction is gated at 10 Mbit/s
+  (median of 30 s windows); the client-to-access-point direction is reported.
+- A 30 minute soak keeps the client associated, loses at most 1% of pings, and
+  shows no kernel panic and no double free in the HAL.
+- The station-mode radio gate still passes on the same software build.
+- Two cold boots both pass (2/2); the evidence includes the access point
+  daemon log, the interface state, the client's link state, a beacon capture
+  and the image/binary sha256.
+
 ## Product reachability gate
 
 Platform: RK3568 board running the FreeBSD product image over the HAL radio.
@@ -108,3 +130,7 @@ Platform: RK3568 board running the FreeBSD product image over the HAL radio.
   observation after the declared time box: stop and record a decision; the
   product fallback is a chip already supported by the native `rtwn` driver, not
   a userspace wireless stack.
+- The access-point daemon cannot be provisioned in a test image: stop; do not
+  pull it into a product image to make the gate possible.
+- Any access-point code path reachable from a product configuration: stop and
+  move it behind a test-only switch.

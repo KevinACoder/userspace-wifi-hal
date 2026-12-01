@@ -34,6 +34,9 @@ struct uwifi_bridge_stats {
 	uint64_t	start;
 	uint64_t	bss;
 	uint64_t	sta_add;
+	uint64_t	sta_remove;
+	uint64_t	sta_table_full;
+	uint64_t	sta_remove_miss;
 };
 
 int uwifi_genl_bridge_register(void);

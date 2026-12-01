@@ -21,6 +21,7 @@
  */
 #include <sys/param.h>
 #include <machine/atomic.h>
+#include <sys/endian.h>
 #include <sys/kernel.h>
 #include <sys/mbuf.h>
 #include <sys/module.h>
@@ -30,6 +31,7 @@
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/taskqueue.h>
+#include <sys/time.h>
 
 #include <net/if.h>
 #include <net/if_media.h>
@@ -81,6 +83,20 @@ struct uwifi_rx {
 };
 
 /*
+ * Driver-private part of a vap.  The access-point mode needs state that lives
+ * as long as the vap: the soft-beacon timer and the beacon template.  The
+ * transmit path for both modes is unchanged (beacons go out through the same
+ * uwifi_tx_start() tunnel as every other MPDU).
+ */
+struct uwifi_vap {
+	struct ieee80211vap	vap;		/* must be first */
+	struct timeout_task	bcn_task;
+	struct mbuf		*bcn_mbuf;	/* current template, may be NULL */
+	int			bcn_running;	/* timer armed (RUN state) */
+	int			bcn_dirty;	/* template must be rebuilt */
+};
+
+/*
  * A TX completion from the daemon.  The generic-netlink command handler
  * runs on the netlink taskqueue, which is not the context the rest of
  * net80211 runs in; hand the completion to the net80211 taskqueue
@@ -106,6 +122,7 @@ struct uwifi_softc {
 	int			radio_up;
 	int			(*default_newstate)(struct ieee80211vap *,
 				    enum ieee80211_state, int);
+	void			(*default_node_free)(struct ieee80211_node *);
 	uint8_t			mac[6];
 	uint64_t		cookie;
 	TAILQ_HEAD(, uwifi_tx)	txq;
@@ -136,6 +153,15 @@ struct uwifi_softc {
 	u_int			tx_mgmt_probe;
 	u_int			tx_data;
 	u_int			tx_evt_fail;
+	/*
+	 * Access-point observability: soft beacons produced by the driver's own
+	 * timer, and the per-client station notifications the daemon needs for
+	 * its userspace station table.  All read-only counters.
+	 */
+	u_int			bcn_sent;
+	u_int			bcn_fail;
+	u_int			sta_add_evt;
+	u_int			sta_remove_evt;
 	/*
 	 * How long a frame waited between net80211 handing it over and its
 	 * completion arriving back from the daemon.  One tick is 1 ms, so the
@@ -217,6 +243,14 @@ SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_data, CTLFLAG_RD, &uwifi_sc.tx_data, 0,
     "data frames handed to the driver");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_evt_fail, CTLFLAG_RD,
     &uwifi_sc.tx_evt_fail, 0, "frames refused because the TX event could not be sent");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, bcn_sent, CTLFLAG_RD, &uwifi_sc.bcn_sent, 0,
+    "soft beacon frames handed to the tunnel timer");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, bcn_fail, CTLFLAG_RD, &uwifi_sc.bcn_fail, 0,
+    "soft beacon frames that could not be built or queued");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, sta_add_evt, CTLFLAG_RD,
+    &uwifi_sc.sta_add_evt, 0, "per-client STA_ADD events emitted");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, sta_remove_evt, CTLFLAG_RD,
+    &uwifi_sc.sta_remove_evt, 0, "per-client STA_REMOVE events emitted");
 
 static void uwifi_parent(struct ieee80211com *);
 static int uwifi_wme_update(struct ieee80211com *);
@@ -231,6 +265,10 @@ static void uwifi_set_channel(struct ieee80211com *);
 static void uwifi_rx_task(void *, int);
 static void uwifi_txdone_task(void *, int);
 static void uwifi_tx_reap(void *, int);
+static void uwifi_beacon_task(void *, int);
+static void uwifi_update_beacon(struct ieee80211vap *, int);
+static void uwifi_newassoc(struct ieee80211_node *, int);
+static void uwifi_node_free(struct ieee80211_node *);
 static void uwifi_tx_trace(struct uwifi_softc *, struct ieee80211_node *,
     struct mbuf *, int);
 static struct ieee80211vap *uwifi_vap_create(struct ieee80211com *,
@@ -532,6 +570,41 @@ uwifi_evt_sta(struct uwifi_softc *sc, uint8_t cmd, struct ieee80211_node *ni)
 	nlattr_add_u16(w, UWIFI_ATTR_RATE, 0);
 	ok = uwifi_evt_end(w);
 	uwifi_evt_note(sc, ok);
+	if (ok) {
+		if (cmd == UWIFI_EVT_STA_ADD)
+			atomic_add_int(&sc->sta_add_evt, 1);
+		else if (cmd == UWIFI_EVT_STA_REMOVE)
+			atomic_add_int(&sc->sta_remove_evt, 1);
+	}
+}
+
+/*
+ * The removal event needs no capability set: the daemon looks the station up
+ * by MAC in the table the STA_ADD built and tears it down there.  Emitting it
+ * from the node-free path keeps the userspace table in step with net80211
+ * even when the station times out instead of deauthenticating.
+ */
+static void
+uwifi_evt_sta_mac(struct uwifi_softc *sc, uint8_t cmd, const uint8_t mac[6])
+{
+	struct nl_writer nw;
+	struct nl_writer *w;
+	bool ok;
+
+	if (mac == NULL) {
+		uwifi_evt_note(sc, false);
+		return;
+	}
+	w = uwifi_evt_begin(sc, cmd, &nw, 16 + 2 * (NLA_HDRLEN + 8));
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
+		return;
+	}
+	nlattr_add(w, UWIFI_ATTR_MAC, 6, mac);
+	ok = uwifi_evt_end(w);
+	uwifi_evt_note(sc, ok);
+	if (ok && cmd == UWIFI_EVT_STA_REMOVE)
+		atomic_add_int(&sc->sta_remove_evt, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -977,6 +1050,8 @@ static void
 uwifi_rx_task(void *arg, int pending)
 {
 	struct uwifi_softc *sc = arg;
+	struct ieee80211_rx_stats rxs;
+	struct ieee80211_node *ni;
 	struct uwifi_rx *rx;
 
 	(void)pending;
@@ -988,7 +1063,35 @@ uwifi_rx_task(void *arg, int pending)
 		mtx_unlock(&sc->sc_mtx);
 		if (rx == NULL)
 			break;
-		ieee80211_input_all(&sc->ic, rx->m, rx->rssi, rx->nf);
+		/*
+		 * Resolve the sender's node before handing the frame up.  The
+		 * all-vaps path always uses the vap's bss node, which is right
+		 * for the station role but wrong for an access point: hostap
+		 * would answer every client AUTH/ASSOC as "not authenticated"
+		 * (the frame arrives on the bss node) and the CCMP receive
+		 * path would look the key up on the wrong node.  Real drivers
+		 * resolve the node per frame and fall back to the all-vaps
+		 * delivery only when the node is unknown (scan, probe, first
+		 * association).
+		 */
+		ni = NULL;
+		if (rx->m->m_len >= sizeof(struct ieee80211_frame_min))
+			ni = ieee80211_find_rxnode(&sc->ic,
+			    mtod(rx->m, const struct ieee80211_frame_min *));
+		if (ni != NULL) {
+			bzero(&rxs, sizeof(rxs));
+			rxs.r_flags = IEEE80211_R_NF | IEEE80211_R_RSSI;
+			rxs.c_nf = rx->nf;
+			rxs.c_rssi = rx->rssi;
+			if (ieee80211_add_rx_params(rx->m, &rxs) != 0)
+				(void)ieee80211_input_mimo(ni, rx->m);
+			else
+				m_freem(rx->m);
+			ieee80211_free_node(ni);
+		} else {
+			(void)ieee80211_input_all(&sc->ic, rx->m, rx->rssi,
+			    rx->nf);
+		}
 		free(rx, M_TEMP);
 	}
 }
@@ -1097,15 +1200,18 @@ uwifi_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
     const uint8_t mac[IEEE80211_ADDR_LEN])
 {
 	struct uwifi_softc *sc = ic->ic_softc;
+	struct uwifi_vap *uvp;
 	struct ieee80211vap *vap;
 	uint8_t myaddr[IEEE80211_ADDR_LEN] = { 0 };
 
-	if (opmode != IEEE80211_M_STA && opmode != IEEE80211_M_MONITOR)
+	if (opmode != IEEE80211_M_STA && opmode != IEEE80211_M_MONITOR &&
+	    opmode != IEEE80211_M_HOSTAP)
 		return (NULL);
-	vap = malloc(sizeof(*vap), M_80211_VAP, M_WAITOK | M_ZERO);
+	uvp = malloc(sizeof(*uvp), M_80211_VAP, M_WAITOK | M_ZERO);
+	vap = &uvp->vap;
 	if (ieee80211_vap_setup(ic, vap, name, unit, opmode,
 	    flags | IEEE80211_CLONE_NOBEACONS, bssid) != 0) {
-		free(vap, M_80211_VAP);
+		free(uvp, M_80211_VAP);
 		return (NULL);
 	}
 	if (memcmp(ic->ic_macaddr, "\x00\x00\x00\x00\x00\x00", 6) != 0)
@@ -1116,20 +1222,65 @@ uwifi_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 		IEEE80211_ADDR_COPY(myaddr, ic->ic_macaddr);
 	sc->default_newstate = vap->iv_newstate;
 	vap->iv_newstate = uwifi_newstate;
+	/*
+	 * Access-point mode: net80211 does not transmit beacons for any driver
+	 * (it only builds them), so the vap owns a soft-beacon timer.  The
+	 * timer runs on the net80211 taskqueue so it serialises with the state
+	 * machine and the receive path.  The HAL assigns one firmware mac-id
+	 * per station, so the AID space stops at the driver's mac-id limit
+	 * (rtw88 RTW_MAX_MAC_ID_NUM is 32; one client is the design point).
+	 */
+	if (opmode == IEEE80211_M_HOSTAP) {
+		TIMEOUT_TASK_INIT(ic->ic_tq, &uvp->bcn_task, 0,
+		    uwifi_beacon_task, vap);
+		vap->iv_update_beacon = uwifi_update_beacon;
+		vap->iv_max_aid = 31;
+	}
 	ieee80211_vap_attach(vap, ieee80211_media_change,
 	    ieee80211_media_status, myaddr);
 	uwifi_evt_vif(sc, UWIFI_EVT_VIF_ADD, (uint8_t)opmode, myaddr);
 	return (vap);
 }
 
+/*
+ * Mark the beacon dirty.  The timer rebuilds the frame from the current vap
+ * state on every tick, so the only thing to do here is to remember that the
+ * cached template may be stale (TIM bitmap, RSN IE from the authenticator,
+ * CSA/quiet elements all reach the driver through this hook).
+ */
+static void
+uwifi_update_beacon(struct ieee80211vap *vap, int item)
+{
+	struct uwifi_softc *sc = vap->iv_ic->ic_softc;
+	struct uwifi_vap *uvp = (struct uwifi_vap *)vap;
+
+	(void)item;
+	mtx_lock(&sc->sc_mtx);
+	uvp->bcn_dirty = 1;
+	mtx_unlock(&sc->sc_mtx);
+}
+
 static void
 uwifi_vap_delete(struct ieee80211vap *vap)
 {
 	struct uwifi_softc *sc = vap->iv_ic->ic_softc;
+	struct uwifi_vap *uvp = (struct uwifi_vap *)vap;
 
+	if (vap->iv_opmode == IEEE80211_M_HOSTAP) {
+		mtx_lock(&sc->sc_mtx);
+		uvp->bcn_running = 0;
+		mtx_unlock(&sc->sc_mtx);
+		taskqueue_cancel_timeout(vap->iv_ic->ic_tq, &uvp->bcn_task,
+		    NULL);
+		taskqueue_drain_timeout(vap->iv_ic->ic_tq, &uvp->bcn_task);
+		if (uvp->bcn_mbuf != NULL) {
+			m_freem(uvp->bcn_mbuf);
+			uvp->bcn_mbuf = NULL;
+		}
+	}
 	uwifi_evt_simple(sc, UWIFI_EVT_VIF_REMOVE);
 	ieee80211_vap_detach(vap);
-	free(vap, M_80211_VAP);
+	free(uvp, M_80211_VAP);
 }
 
 /*
@@ -1145,10 +1296,162 @@ uwifi_wme_update(struct ieee80211com *ic)
 	return (0);
 }
 
+/* ------------------------------------------------------------------ */
+/* access point: soft beacons and per-client station events            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The frame's timestamp field.  ieee80211_beacon_alloc() zeroes it ("set by
+ * hardware/driver", net80211) because every real driver has a TSF; this radio
+ * has no beacon offload, so the kernel fills it from the monotonic clock
+ * before the frame is handed to the tunnel.  Without it clients see TSF=0 and
+ * some power-save/TSF-sync paths behave badly.
+ */
+static void
+uwifi_beacon_tsf(struct mbuf *m)
+{
+	struct timeval tv;
+	uint8_t tsf[8];
+
+	microuptime(&tv);
+	le64enc(tsf, (uint64_t)tv.tv_sec * 1000000 + (uint64_t)tv.tv_usec);
+	m_copyback(m, 24, sizeof(tsf), tsf);
+}
+
+static int
+uwifi_beacon_ticks(struct ieee80211vap *vap)
+{
+	int intval = 100;		/* TU; hostapd default beacon interval */
+
+	if (vap->iv_bss != NULL && vap->iv_bss->ni_intval != 0)
+		intval = vap->iv_bss->ni_intval;
+	/* one TU is 1024 us, hz is ticks per second */
+	intval = (hz * intval * 1024) / 1000000;
+	return (intval > 0 ? intval : 1);
+}
+
+/*
+ * One beacon period.  Runs on the net80211 taskqueue (ic_tq), serialised with
+ * the state machine and the receive path.  The frame is rebuilt from the live
+ * vap state (TIM bitmap, RSN/WPA IE installed by the authenticator, CSA and
+ * quiet elements) and leaves through the ordinary transmit tunnel, so the
+ * userspace radio treats it exactly like any other management frame.
+ */
+static void
+uwifi_beacon_task(void *arg, int pending)
+{
+	struct ieee80211vap *vap = arg;
+	struct uwifi_vap *uvp = (struct uwifi_vap *)vap;
+	struct ieee80211com *ic = vap->iv_ic;
+	struct uwifi_softc *sc = ic->ic_softc;
+	struct mbuf *m, *copy;
+	int running, dirty;
+
+	(void)pending;
+	mtx_lock(&sc->sc_mtx);
+	running = uvp->bcn_running;
+	dirty = uvp->bcn_dirty;
+	uvp->bcn_dirty = 0;
+	mtx_unlock(&sc->sc_mtx);
+	if (!running || vap->iv_state != IEEE80211_S_RUN ||
+	    vap->iv_bss == NULL)
+		return;
+	if (vap->iv_bss->ni_chan == NULL ||
+	    vap->iv_bss->ni_chan == IEEE80211_CHAN_ANYC)
+		goto rearm;
+	if (dirty && uvp->bcn_mbuf != NULL) {
+		m_freem(uvp->bcn_mbuf);
+		uvp->bcn_mbuf = NULL;
+	}
+	if (uvp->bcn_mbuf == NULL) {
+		uvp->bcn_mbuf = ieee80211_beacon_alloc(vap->iv_bss);
+		if (uvp->bcn_mbuf == NULL) {
+			atomic_add_int(&sc->bcn_fail, 1);
+			goto rearm;
+		}
+		(void)ieee80211_beacon_update(vap->iv_bss, uvp->bcn_mbuf, 0);
+	} else if (ieee80211_beacon_update(vap->iv_bss, uvp->bcn_mbuf, 0) != 0) {
+		/* dynamic part outgrew the template: rebuild it */
+		m_freem(uvp->bcn_mbuf);
+		uvp->bcn_mbuf = ieee80211_beacon_alloc(vap->iv_bss);
+		if (uvp->bcn_mbuf == NULL) {
+			atomic_add_int(&sc->bcn_fail, 1);
+			goto rearm;
+		}
+		(void)ieee80211_beacon_update(vap->iv_bss, uvp->bcn_mbuf, 0);
+	}
+	m = uvp->bcn_mbuf;
+	copy = m_copym(m, 0, M_COPYALL, M_NOWAIT);
+	if (copy == NULL) {
+		atomic_add_int(&sc->bcn_fail, 1);
+		goto rearm;
+	}
+	uwifi_beacon_tsf(copy);
+	if (uwifi_tx_start(sc, NULL, copy, 1) != 0) {
+		atomic_add_int(&sc->bcn_fail, 1);
+		/* on error the caller keeps ownership of the mbuf */
+		m_freem(copy);
+	} else {
+		atomic_add_int(&sc->bcn_sent, 1);
+	}
+rearm:
+	mtx_lock(&sc->sc_mtx);
+	running = uvp->bcn_running;
+	mtx_unlock(&sc->sc_mtx);
+	if (running)
+		taskqueue_enqueue_timeout(ic->ic_tq, &uvp->bcn_task,
+		    uwifi_beacon_ticks(vap));
+}
+
+/*
+ * A client associated.  net80211 hands the driver the fully negotiated node
+ * (AID, rate set, HT capabilities); the daemon turns that into a userspace
+ * station record so the HAL can program the firmware rate table and per-peer
+ * transmit state.
+ */
+static void
+uwifi_newassoc(struct ieee80211_node *ni, int isnew)
+{
+	struct ieee80211vap *vap = ni->ni_vap;
+	struct uwifi_softc *sc;
+
+	if (vap == NULL || vap->iv_opmode != IEEE80211_M_HOSTAP)
+		return;
+	if (!isnew || ni == vap->iv_bss)
+		return;
+	sc = vap->iv_ic->ic_softc;
+	uwifi_evt_sta(sc, UWIFI_EVT_STA_ADD, ni);
+}
+
+/*
+ * A node is being freed.  For access-point client nodes this is the end of
+ * the userspace station's life (deauth, disassoc or inactivity timeout); the
+ * event carries the MAC only, the daemon finds the record it built at
+ * association.  Runs in any context: the netlink writer allocates without
+ * sleeping (the same contract the TX path relies on).
+ */
+static void
+uwifi_node_free(struct ieee80211_node *ni)
+{
+	struct ieee80211vap *vap = ni->ni_vap;
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+	void (*freefn)(struct ieee80211_node *);
+
+	if (vap != NULL && vap->iv_opmode == IEEE80211_M_HOSTAP &&
+	    ni != vap->iv_bss &&
+	    (ni->ni_associd != 0 ||
+	     (ni->ni_flags & IEEE80211_NODE_ASSOCID) != 0))
+		uwifi_evt_sta_mac(sc, UWIFI_EVT_STA_REMOVE, ni->ni_macaddr);
+	freefn = sc->default_node_free;
+	if (freefn != NULL && freefn != uwifi_node_free)
+		freefn(ni);
+}
+
 static int
 uwifi_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 {
 	struct uwifi_softc *sc = vap->iv_ic->ic_softc;
+	struct uwifi_vap *uvp = (struct uwifi_vap *)vap;
 	int error;
 
 	/*
@@ -1170,9 +1473,31 @@ uwifi_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 			break;
 		case IEEE80211_S_RUN:
 			uwifi_evt_bss(sc, vap);
-			if (vap->iv_bss != NULL)
+			if (vap->iv_opmode == IEEE80211_M_HOSTAP) {
+				/*
+				 * The access point is up: start the soft-beacon
+				 * timer.  This replaces the bss-node station
+				 * notification the station mode sends, because
+				 * in hostap the bss node is the AP itself.
+				 */
+				mtx_lock(&sc->sc_mtx);
+				uvp->bcn_running = 1;
+				mtx_unlock(&sc->sc_mtx);
+				taskqueue_enqueue_timeout(vap->iv_ic->ic_tq,
+				    &uvp->bcn_task, 1);
+			} else if (vap->iv_opmode == IEEE80211_M_STA &&
+			    vap->iv_bss != NULL) {
 				uwifi_evt_sta(sc, UWIFI_EVT_STA_ADD,
 				    vap->iv_bss);
+			}
+			break;
+		case IEEE80211_S_INIT:
+		case IEEE80211_S_SCAN:
+			if (vap->iv_opmode == IEEE80211_M_HOSTAP) {
+				mtx_lock(&sc->sc_mtx);
+				uvp->bcn_running = 0;
+				mtx_unlock(&sc->sc_mtx);
+			}
 			break;
 		default:
 			break;
@@ -1371,6 +1696,7 @@ uwifi_attach(void)
 	ic->ic_phytype = IEEE80211_T_OFDM;
 	ic->ic_opmode = IEEE80211_M_STA;
 	ic->ic_caps = IEEE80211_C_STA | IEEE80211_C_MONITOR |
+	    IEEE80211_C_HOSTAP |
 	    IEEE80211_C_WPA | IEEE80211_C_WME | IEEE80211_C_SHPREAMBLE |
 	    IEEE80211_C_SHSLOT | IEEE80211_C_TXPMGT;
 	ic->ic_htcaps = IEEE80211_HTCAP_SHORTGI20 |
@@ -1399,6 +1725,16 @@ uwifi_attach(void)
 	ic->ic_scan_end = uwifi_scan_end;
 	ic->ic_vap_create = uwifi_vap_create;
 	ic->ic_vap_delete = uwifi_vap_delete;
+	/*
+	 * Per-client station notifications for the access-point role.  The
+	 * node-free hook is wrapped (net80211 installed its own in
+	 * ieee80211_ifattach), the association hook is only meaningful for
+	 * hostap: the station role's peer is the bss node, which the state
+	 * machine already reports.
+	 */
+	sc->default_node_free = ic->ic_node_free;
+	ic->ic_node_free = uwifi_node_free;
+	ic->ic_newassoc = uwifi_newassoc;
 	ieee80211_set_software_ciphers(ic, IEEE80211_CRYPTO_WEP |
 	    IEEE80211_CRYPTO_TKIP | IEEE80211_CRYPTO_AES_CCM);
 	if (bootverbose)

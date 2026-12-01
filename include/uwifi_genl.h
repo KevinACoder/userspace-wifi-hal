@@ -19,7 +19,10 @@
  *       BSS         association state/bssid/aid changed
  *       STA_ADD/REMOVE  a station was associated/removed; STA_ADD also
  *                       carries the negotiated rate/HT capability set
- *                       (version 3)
+ *                       (version 3).  STA_REMOVE carries the MAC only: the
+ *                       daemon tears down the station record it built at
+ *                       association.  In the access-point role both are per
+ *                       client; in the station role STA_ADD is the peer AP.
  *
  *   user -> kernel (commands):
  *       ATTACH      the daemon is up and owns the radio (mac)

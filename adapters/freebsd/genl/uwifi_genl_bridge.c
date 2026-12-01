@@ -60,11 +60,28 @@ _Static_assert(UWIFI_BRIDGE_CB_OFFSET +
     sizeof(struct uwifi_bridge_cb) <= sizeof(((struct sk_buff *)0)->cb),
     "uwifi bridge cookie must fit in skb->cb");
 
+/*
+ * One userspace station record per associated client.  The kernel's net80211
+ * node table is the authority; this table only mirrors what the userspace
+ * driver needs (mac-id, rate adaptation table, per-peer queues), so it is
+ * sized for the single-client bench and for a small hotspot, not for a large
+ * deployment (the chip has RTW_MAX_MAC_ID_NUM mac ids, 32 in the imported
+ * driver).
+ */
+#define	UWIFI_BRIDGE_MAX_STAS	16
+
+struct uwifi_bridge_sta {
+	uint8_t			addr[6];
+	uint16_t		aid;
+	struct ieee80211_sta	*sta;
+};
+
 struct uwifi_bridge {
 	struct uwifi_genl	*genl;
 	struct ieee80211_hw	*hw;
 	struct ieee80211_vif	*vif;
-	struct ieee80211_sta	*sta;
+	uint8_t			vif_type;	/* NL80211_IFTYPE_* of the vif */
+	struct uwifi_bridge_sta	stas[UWIFI_BRIDGE_MAX_STAS];
 	struct uwifi_bridge_stats stats;
 	int			started;
 	int			stop;
@@ -109,6 +126,44 @@ map_iftype(uint8_t vif_type)
 	default:
 		return (NL80211_IFTYPE_STATION);
 	}
+}
+
+/*
+ * The userspace station table.  Keyed by MAC (addr1 of the frames the kernel
+ * hands down); a broadcast or multicast destination finds no entry and the
+ * transmit path falls back to a per-vif frame, which is what the driver
+ * expects for group-addressed traffic.
+ */
+static struct uwifi_bridge_sta *
+bridge_sta_find(const uint8_t *addr)
+{
+	unsigned int i;
+
+	if (addr == NULL)
+		return (NULL);
+	for (i = 0; i < UWIFI_BRIDGE_MAX_STAS; i++) {
+		if (g_bridge.stas[i].sta != NULL &&
+		    memcmp(g_bridge.stas[i].addr, addr, 6) == 0)
+			return (&g_bridge.stas[i]);
+	}
+	return (NULL);
+}
+
+static struct uwifi_bridge_sta *
+bridge_sta_slot(const uint8_t *addr)
+{
+	struct uwifi_bridge_sta *st;
+	unsigned int i;
+
+	/* re-association of the same client reuses its record */
+	st = bridge_sta_find(addr);
+	if (st != NULL)
+		return (st);
+	for (i = 0; i < UWIFI_BRIDGE_MAX_STAS; i++) {
+		if (g_bridge.stas[i].sta == NULL)
+			return (&g_bridge.stas[i]);
+	}
+	return (NULL);
 }
 
 static void
@@ -253,6 +308,7 @@ rate_idx_from_dot11(uint16_t dot11rate)
 static void
 bridge_tx(struct uwifi_genl_event *ev)
 {
+	struct uwifi_bridge_sta *st = NULL;
 	struct sk_buff *skb;
 	struct ieee80211_tx_info *info;
 	const uint8_t *frame;
@@ -267,6 +323,14 @@ bridge_tx(struct uwifi_genl_event *ev)
 	frame = ev->frame;
 	fc0 = frame[0];
 	stat_inc(&g_bridge.stats.tx_ev);
+	/*
+	 * Access point: the userspace driver needs the per-peer station (mac id,
+	 * rate-adaptation table, queues) for unicast traffic.  In station mode
+	 * the table holds the AP itself, so the same lookup works there.  Group
+	 * addresses have no peer and use the per-vif default.
+	 */
+	if ((frame[4] & 0x01) == 0)
+		st = bridge_sta_find(frame + 4);
 	if ((fc0 & 0x0c) == 0x00) {		/* management */
 		switch (fc0 & 0xf0) {
 		case 0xb0:			/* AUTH */
@@ -321,14 +385,15 @@ bridge_tx(struct uwifi_genl_event *ev)
 		    (unsigned)info->flags,
 		    (unsigned)info->control.rates[0].idx,
 		    (unsigned)info->control.rates[0].count,
-		    (void *)g_bridge.sta, (void *)g_bridge.vif,
+		    (void *)(st != NULL ? st->sta : NULL), (void *)g_bridge.vif,
 		    (void *)info->control.hw_key,
 		    (unsigned)(skb->data[0] & 0x0c),
 		    (unsigned)skb->data[0], (unsigned)skb->data[1],
 		    ccmp_keyid, (unsigned long long)ccmp_pn);
 	}
 	stat_inc(&g_bridge.stats.tx_to_driver);
-	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif, g_bridge.sta, skb);
+	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif,
+	    st != NULL ? st->sta : NULL, skb);
 }
 
 static void
@@ -346,11 +411,21 @@ bridge_bss(struct uwifi_genl_event *ev)
 		bss->bssid = bss->addr;
 		changed |= BSS_CHANGED_BSSID;
 	}
-	vif->cfg.assoc = (ev->state == 5 /* IEEE80211_S_RUN */);
-	if (ev->aid != 0)
-		vif->cfg.aid = ev->aid;
-	changed |= BSS_CHANGED_ASSOC;
-	lkpi80211_drv_bss_changed(g_bridge.hw, vif, changed);
+	/*
+	 * Association semantics belong to the station role.  An access point is
+	 * always "associated" to itself; telling the driver BSS_CHANGED_ASSOC
+	 * for an AP vif would make rtw88 download a reserved-page beacon it
+	 * does not have (the beacons are built by net80211 and sent through the
+	 * tunnel here), so the AP only gets the BSSID.
+	 */
+	if (g_bridge.vif_type == NL80211_IFTYPE_STATION) {
+		vif->cfg.assoc = (ev->state == 5 /* IEEE80211_S_RUN */);
+		if (ev->aid != 0)
+			vif->cfg.aid = ev->aid;
+		changed |= BSS_CHANGED_ASSOC;
+	}
+	if (changed != 0)
+		lkpi80211_drv_bss_changed(g_bridge.hw, vif, changed);
 }
 
 /*
@@ -417,8 +492,9 @@ bridge_handle(struct uwifi_genl_event *ev)
 		if (g_bridge.debug)
 			fprintf(stderr, "bridge: VIF_ADD type=%u\n",
 			    ev->vif_type);
+		g_bridge.vif_type = map_iftype(ev->vif_type);
 		g_bridge.vif = lkpi80211_drv_vif_add(g_bridge.hw,
-		    map_iftype(ev->vif_type), ev->mac);
+		    g_bridge.vif_type, ev->mac);
 		break;
 	case UWIFI_EVT_VIF_REMOVE:
 		if (g_bridge.vif != NULL) {
@@ -456,9 +532,16 @@ bridge_handle(struct uwifi_genl_event *ev)
 		 */
 		struct lkpi80211_sta_caps caps;
 
+		struct uwifi_bridge_sta *st;
+
 		stat_inc(&g_bridge.stats.sta_add);
 		if (g_bridge.vif == NULL)
 			break;
+		st = bridge_sta_slot(ev->mac);
+		if (st == NULL) {
+			stat_inc(&g_bridge.stats.sta_table_full);
+			break;
+		}
 		memset(&caps, 0, sizeof(caps));
 		caps.supp_rates = ev->sta_rates;
 		caps.ht_cap = ev->ht_cap;
@@ -472,16 +555,37 @@ bridge_handle(struct uwifi_genl_event *ev)
 			    "mcs=0x%x param=0x%x\n", ev->aid,
 			    (unsigned)ev->sta_rates, (unsigned)ev->ht_cap,
 			    (unsigned)ev->ht_mcs, (unsigned)ev->ht_param);
-		g_bridge.sta = lkpi80211_drv_sta_add(g_bridge.hw,
-		    g_bridge.vif, ev->mac, ev->aid);
-		if (g_bridge.sta != NULL) {
-			lkpi80211_drv_sta_caps(g_bridge.hw, g_bridge.sta,
-			    &caps);
+		st->sta = lkpi80211_drv_sta_add(g_bridge.hw, g_bridge.vif,
+		    ev->mac, ev->aid);
+		if (st->sta != NULL) {
+			memcpy(st->addr, ev->mac, 6);
+			st->aid = ev->aid;
+			lkpi80211_drv_sta_caps(g_bridge.hw, st->sta, &caps);
 			lkpi80211_drv_sta_assoc(g_bridge.hw, g_bridge.vif,
-			    g_bridge.sta, ev->aid);
+			    st->sta, ev->aid);
 			lkpi80211_drv_sta_authorized(g_bridge.hw,
-			    g_bridge.vif, g_bridge.sta);
+			    g_bridge.vif, st->sta);
 		}
+		break;
+	}
+	case UWIFI_EVT_STA_REMOVE: {
+		struct uwifi_bridge_sta *st;
+
+		stat_inc(&g_bridge.stats.sta_remove);
+		st = bridge_sta_find(ev->mac);
+		if (st == NULL) {
+			stat_inc(&g_bridge.stats.sta_remove_miss);
+			break;
+		}
+		if (g_bridge.debug)
+			fprintf(stderr, "bridge: STA_REMOVE %02x:%02x:%02x:"
+			    "%02x:%02x:%02x aid=%u\n", ev->mac[0],
+			    ev->mac[1], ev->mac[2], ev->mac[3], ev->mac[4],
+			    ev->mac[5], (unsigned)st->aid);
+		if (st->sta != NULL && g_bridge.vif != NULL)
+			lkpi80211_drv_sta_remove(g_bridge.hw, g_bridge.vif,
+			    st->sta);
+		memset(st, 0, sizeof(*st));
 		break;
 	}
 	default:
@@ -573,7 +677,8 @@ uwifi_genl_bridge_dump_stats(void)
 	    "txdone_miss=%llu rx_ev=%llu "
 	    "scan_start=%llu scan_end=%llu set_channel=%llu "
 	    "set_chan_bad=%llu vif_add=%llu "
-	    "start=%llu bss=%llu sta_add=%llu\n",
+	    "start=%llu bss=%llu sta_add=%llu sta_remove=%llu "
+	    "sta_table_full=%llu sta_remove_miss=%llu\n",
 	    (unsigned long long)cs.ev_recv,
 	    (unsigned long long)cs.parse_err,
 	    (unsigned long long)cs.recv_err,
@@ -587,7 +692,8 @@ uwifi_genl_bridge_dump_stats(void)
 	    SL(drain_budget_hit), SL(tx_to_driver), SL(txdone),
 	    SL(txdone_miss),
 	    SL(rx_ev), SL(scan_start), SL(scan_end), SL(set_channel),
-	    SL(set_chan_bad), SL(vif_add), SL(start), SL(bss), SL(sta_add));
+	    SL(set_chan_bad), SL(vif_add), SL(start), SL(bss), SL(sta_add),
+	    SL(sta_remove), SL(sta_table_full), SL(sta_remove_miss));
 #undef	SL
 }
 
