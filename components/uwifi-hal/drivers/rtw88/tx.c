@@ -4,6 +4,7 @@
 
 #include "main.h"
 #include "tx.h"
+#include "lkpi_txlat.h"
 #include "fw.h"
 #include "ps.h"
 #include "debug.h"
@@ -187,6 +188,8 @@ void rtw_tx_report_purge_timer(struct timer_list *t)
 		return;
 
 	rtw_warn(rtwdev, "failed to get tx report from firmware\n");
+	lkpi_txlat_note_report_lost((unsigned int)
+	    skb_queue_len(&tx_report->queue));
 
 	spin_lock_irqsave(&tx_report->q_lock, flags);
 	skb_queue_purge(&tx_report->queue);
@@ -228,6 +231,7 @@ static void rtw_tx_report_tx_status(struct rtw_dev *rtwdev,
 		else
 			rtw_debug_tx_fail++;
 	}
+	lkpi_txlat_report(skb);
 	ieee80211_tx_info_clear_status(info);
 	if (acked)
 		info->flags |= IEEE80211_TX_STAT_ACK;
@@ -565,6 +569,7 @@ void rtw_tx(struct rtw_dev *rtwdev,
 	int ret;
 
 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, control->sta, skb);
+	lkpi_txlat_mark_present(skb, LKPI_TXLAT_PUSH);
 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
 	if (ret) {
 		rtw_err(rtwdev, "failed to write TX skb to HCI\n");
@@ -622,6 +627,7 @@ static int rtw_txq_push_skb(struct rtw_dev *rtwdev,
 	rtw_txq_check_agg(rtwdev, rtwtxq, skb);
 
 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
+	lkpi_txlat_mark_present(skb, LKPI_TXLAT_PUSH);
 	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
 	if (ret) {
 		rtw_err(rtwdev, "failed to write TX skb to HCI\n");

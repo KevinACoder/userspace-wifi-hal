@@ -22,6 +22,7 @@
 #include <net/mac80211.h>
 
 #include "linuxkpi_80211.h"
+#include "lkpi_txlat.h"
 
 #include "uwifi_genl.h"
 #include "uwifi_genl_client.h"
@@ -41,14 +42,21 @@ struct uwifi_bridge_cb {
 
 #define UWIFI_BRIDGE_CB_MAGIC	0x57554649u	/* "WUFI" */
 
+/*
+ * The cookie follows the transmit-timeline record (lkpi_txlat.h owns the area
+ * right behind struct ieee80211_tx_info), so the two never overlap.
+ */
+#define	UWIFI_BRIDGE_CB_OFFSET \
+	(sizeof(struct ieee80211_tx_info) + LKPI_TXLAT_SLOT_SIZE)
+
 static inline struct uwifi_bridge_cb *
 uwifi_bridge_cb(struct sk_buff *skb)
 {
 	return ((struct uwifi_bridge_cb *)(void *)
-	    ((char *)skb->cb + sizeof(struct ieee80211_tx_info)));
+	    ((char *)skb->cb + UWIFI_BRIDGE_CB_OFFSET));
 }
 
-_Static_assert(sizeof(struct ieee80211_tx_info) +
+_Static_assert(UWIFI_BRIDGE_CB_OFFSET +
     sizeof(struct uwifi_bridge_cb) <= sizeof(((struct sk_buff *)0)->cb),
     "uwifi bridge cookie must fit in skb->cb");
 
@@ -166,6 +174,7 @@ bridge_tx_complete(struct ieee80211_hw *hw, struct sk_buff *skb)
 	(void)hw;
 	if (g_bridge.genl == NULL || skb == NULL)
 		return;
+	lkpi_txlat_finish(skb);
 	cb = uwifi_bridge_cb(skb);
 	if (cb->magic == UWIFI_BRIDGE_CB_MAGIC) {
 		cookie = cb->cookie;
@@ -300,6 +309,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 		info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
 	uwifi_bridge_cb(skb)->cookie = ev->cookie;
 	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
+	lkpi_txlat_mark(skb, LKPI_TXLAT_REQUEST);
 	if (g_bridge.debug) {
 		bridge_tx_ccmp(ev->frame, ev->frame_len, &ccmp_keyid,
 		    &ccmp_pn);
@@ -454,12 +464,22 @@ uwifi_genl_bridge_register(void)
 {
 	memset(&g_bridge, 0, sizeof(g_bridge));
 	g_bridge.debug = getenv("UWIFI_BRIDGE_DEBUG") != NULL;
-	g_bridge.tx_status_data = 1;
+	/*
+	 * Data frames do not ask the firmware for a per-frame transmit status by
+	 * default: over USB that status arrives as a separate C2H report whose
+	 * arrival pace sets how fast the kernel's in-flight window drains, and
+	 * the driver's own completion path already reports the frame as sent
+	 * once its bulk transfer completed (the semantics every non-status frame
+	 * gets).  Management frames keep asking: the join's completion and the
+	 * reaper accounting were brought up on that path.
+	 * UWIFI_TX_STATUS_DATA=1 restores the per-frame request for data.
+	 */
+	g_bridge.tx_status_data = 0;
 	{
 		const char *v = getenv("UWIFI_TX_STATUS_DATA");
 
-		if (v != NULL && v[0] == '0')
-			g_bridge.tx_status_data = 0;
+		if (v != NULL && v[0] == '1')
+			g_bridge.tx_status_data = 1;
 	}
 	lkpi80211_bridge_register(&uwifi_bridge_ops, NULL);
 	return (0);

@@ -93,6 +93,9 @@ struct uwifi_txdone {
 	STAILQ_ENTRY(uwifi_txdone) next;
 };
 
+/* hw.uwifi.tx_age_*: 0-1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-127, 128+ ms */
+#define	UWIFI_TX_AGE_BUCKETS	8
+
 struct uwifi_softc {
 	struct ieee80211com	ic;
 	struct mtx		sc_mtx;
@@ -133,6 +136,14 @@ struct uwifi_softc {
 	u_int			tx_mgmt_probe;
 	u_int			tx_data;
 	u_int			tx_evt_fail;
+	/*
+	 * How long a frame waited between net80211 handing it over and its
+	 * completion arriving back from the daemon.  One tick is 1 ms, so the
+	 * buckets answer "is the round trip a millisecond or five" - the
+	 * question a throughput wall asks of the tunnel.  Read-only, and the
+	 * reader differences two snapshots.
+	 */
+	u_int			tx_age[UWIFI_TX_AGE_BUCKETS];
 	int			detaching;
 	STAILQ_HEAD(, uwifi_rx)	rxq;
 	struct task		rx_task;
@@ -186,6 +197,22 @@ SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_mgmt_assoc, CTLFLAG_RD,
     &uwifi_sc.tx_mgmt_assoc, 0, "ASSOC/REASSOC request frames handed to the driver");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_mgmt_probe, CTLFLAG_RD,
     &uwifi_sc.tx_mgmt_probe, 0, "probe request frames handed to the driver");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_0_1ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age[0], 0, "TX frames completed within 1 ms");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_2_3ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age[1], 0, "TX frames completed within 2-3 ms");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_4_7ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age[2], 0, "TX frames completed within 4-7 ms");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_8_15ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age[3], 0, "TX frames completed within 8-15 ms");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_16_31ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age[4], 0, "TX frames completed within 16-31 ms");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_32_63ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age[5], 0, "TX frames completed within 32-63 ms");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_64_127ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age[6], 0, "TX frames completed within 64-127 ms");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_128ms_up, CTLFLAG_RD,
+    &uwifi_sc.tx_age[7], 0, "TX frames completed after 128 ms or more");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_data, CTLFLAG_RD, &uwifi_sc.tx_data, 0,
     "data frames handed to the driver");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_evt_fail, CTLFLAG_RD,
@@ -827,6 +854,30 @@ uwifi_tx_complete(struct uwifi_softc *sc, uint64_t cookie, int acked, int rc)
 		return;
 	}
 	sc->txdone_ok++;
+	{
+		int age = (int)(ticks - tx->birth);
+		unsigned int b;
+
+		if (age < 0)
+			age = 0;
+		if (age <= 1)
+			b = 0;
+		else if (age <= 3)
+			b = 1;
+		else if (age <= 7)
+			b = 2;
+		else if (age <= 15)
+			b = 3;
+		else if (age <= 31)
+			b = 4;
+		else if (age <= 63)
+			b = 5;
+		else if (age <= 127)
+			b = 6;
+		else
+			b = 7;
+		atomic_add_int(&sc->tx_age[b], 1);
+	}
 	(void)acked;
 	ieee80211_tx_complete(tx->ni, tx->m, rc > 0 ? rc : 0);
 	free(tx, M_TEMP);

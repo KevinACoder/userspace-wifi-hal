@@ -14,6 +14,7 @@
 #include "fw.h"
 #include "ps.h"
 #include "usb.h"
+#include "lkpi_txlat.h"
 
 static bool rtw_switch_usb_mode = true;
 module_param_named(switch_usb_mode, rtw_switch_usb_mode, bool, 0644);
@@ -333,6 +334,7 @@ static void rtw_usb_write_port_tx_complete(struct urb *urb)
 		info = IEEE80211_SKB_CB(skb);
 		tx_data = rtw_usb_get_tx_data(skb);
 
+		lkpi_txlat_urb_done(skb);
 		skb_pull(skb, rtwdev->chip->tx_pkt_desc_sz);
 
 		/* enqueue to wait for tx report */
@@ -415,6 +417,7 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 
 	if (skb_queue_empty(list)) {
 		skb_head = skb_iter;
+		lkpi_txlat_mark_present(skb_head, LKPI_TXLAT_SUBMIT);
 		goto queue;
 	}
 
@@ -434,6 +437,14 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 
 		agg_num++;
 
+		/*
+		 * Stamped here, while the transfer buffer is still exclusively
+		 * this thread's: the completion callback dequeues these same
+		 * frames from another thread, so a walk after the submit would
+		 * race it.  The delta to the completion then covers the submit
+		 * and the engine's queue wait as well as the transfer itself.
+		 */
+		lkpi_txlat_mark_present(skb_iter, LKPI_TXLAT_SUBMIT);
 		skb_queue_tail(&txcb->tx_ack_queue, skb_iter);
 
 		spin_lock_irqsave(&list->lock, flags);
@@ -464,6 +475,8 @@ queue:
 		kfree(txcb);
 		return false;
 	}
+
+	lkpi_txlat_note_agg((unsigned int)agg_num);
 
 	return true;
 }

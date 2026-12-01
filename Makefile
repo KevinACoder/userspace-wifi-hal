@@ -65,6 +65,7 @@ LK_SRCS := \
 	$(LK)/linuxkpi_cfg80211.c \
 	$(LK)/linuxkpi_netdev.c \
 	$(LK)/linuxkpi_txq.c \
+	$(LK)/lkpi_txlat.c \
 	$(LK)/linuxkpi_wiphy_work.c \
 	$(LK)/linuxkpi_platform_target.c \
 	$(LK)/fw_registry.c \

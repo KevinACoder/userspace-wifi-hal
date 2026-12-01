@@ -26,6 +26,7 @@
 
 #include "main.h"
 #include "usb.h"
+#include "lkpi_txlat.h"
 #include "uwifi_genl_bridge.h"
 
 struct uwifi_libusb;
@@ -156,12 +157,27 @@ uwifi_daemon_run(const char *fw_dir)
 			fprintf(stderr, "debug: verbose on\n");
 		}
 	}
+	/*
+	 * The transmit-timeline diagnostic (UWIFI_TX_LAT=1): five timestamps
+	 * per frame, printed on SIGUSR1.  Off by default; it costs one branch
+	 * per mark and a clock read per stamp when on.
+	 */
+	{
+		const char *lat = getenv("UWIFI_TX_LAT");
+
+		if (lat != NULL && lat[0] == '1') {
+			lkpi_txlat_enable(1);
+			lkpi_txlat_reset();
+			fprintf(stderr, "debug: tx_lat=1\n");
+		}
+	}
 	fprintf(stderr, "uwifi-hald: radio ready, entering the bridge loop\n");
 	while (!g_stop) {
 		if (g_stats) {
 			g_stats = 0;
 			uwifi_genl_bridge_dump_stats();
 			rtw_debug_dump_stats((struct rtw_dev *)hw->priv);
+			lkpi_txlat_print();
 		}
 		uwifi_genl_bridge_poll(100);
 	}
