@@ -32,6 +32,102 @@ RK3568.  The Linux `mac80211_hwsim` adapter remains the hardware-independent
 development path.  See `docs/GATES.md` for the acceptance gates and
 `kernel/freebsd/if_uwifi/README.md` for build/load instructions.
 
+## Throughput
+
+Report-only measurements on the development bench: one RTL8821CU adapter,
+one 1T1R stream at 20 MHz in the 2.4 GHz band, WPA2, a second host serving as
+the access point.  No throughput gate is defined in `docs/GATES.md`; the
+numbers are quoted with their conditions so they can be compared.
+
+| Path | Direction | Load | Median |
+|---|---|---|---|
+| FreeBSD kernel bridge (`net80211` + `if_uwifi` + HAL) | board to AP | `iperf3` TCP, 30 s, one stream | **16.7 / 17.2 Mbit/s** (two cold boots, three runs each) |
+| FreeBSD user-space HAL (frame harness, no kernel bridge) | AP to board | 20 MiB TCP fetch | 18.6 Mbit/s |
+| Linux user-space HAL (same HAL, hwsim adapter) | AP to board | 20 MiB TCP fetch | 16.8 Mbit/s |
+| Linux in-kernel `rtw88` (reference only, not built here) | AP to board | 20 MiB TCP fetch | 43.6 Mbit/s |
+
+How the rows were measured, same adapter and AP for all of them:
+
+- integrated path: `iperf3 -s` on the AP host, `iperf3 -c <ap-address> -t 30`
+  on the board; three runs per cold boot, median of the three, two cold boots.
+- user-space rows: a 20 MiB file served over HTTP from the AP host and
+  downloaded on the board (wall-clock timed on the board), three runs, median.
+
+The first row is the integrated product path; the other three bound what this
+design can reach.  Read them as two questions:
+
+- **FreeBSD against Linux, same userspace design and the same download
+  load.** 18.6 against 16.8 Mbit/s: the FreeBSD port is not slower, and both
+  are bounded by the same userspace pipeline.  The integrated product path
+  measures 16.7-17.2 Mbit/s in the opposite direction, the same order of
+  magnitude.  (The rows use different directions, so subtract nothing - the
+  comparison is the userspace design, not the direction.)
+- **Userspace against the in-kernel driver.** The 2.6x gap is the aggregation:
+  the kernel runs A-MPDU (about 0.006 ACK per data frame) while the userspace
+  path sends one MPDU per frame with one hardware ACK (about 0.53 per frame).
+  The remaining limit is the USB transfer model: one frame per bulk-out
+  transfer, about 0.78 ms per transfer round trip, measured with the built-in
+  transmit timeline (`UWIFI_TX_LAT=1`).  Aggregating several frames into one
+  transfer (`usb_tx_agg_desc_num` is 3 for this chip) is the next lever and is
+  not implemented yet.
+
+One change belongs in this record: data frames no longer ask the firmware for a
+per-frame transmit status.  Over USB that status arrives as a separate C2H
+report whose pace capped the kernel's in-flight window at about 208 frames/s;
+riding the driver's ordinary completion path took board-to-AP from 2.4 to
+16.7 Mbit/s.  Management frames still request it.  `UWIFI_TX_STATUS_DATA=1`
+restores the old behaviour for a measurement arm.
+
+## Console walkthrough
+
+What a healthy session looks like on the board's serial console, and which
+lines are worth stopping for.  Addresses, identifiers and file names are
+placeholders; the lab's serial/power/TFTP tooling is described in
+`docs/BOARD.md` and is not part of this repository.
+
+```
+# kernel: the bridge module is loaded and the daemon has attached
+uwifi: genl family <id> group <id>
+uwifi: uwifi0 attached
+uwifi: daemon attached
+uwifi0: need multicast update callback
+
+# daemon: firmware, bring-up, ready
+firmware: /usr/local/share/uwifi/rtw8821c_fw.bin (<bytes> bytes)
+rtw_usb_probe: rc=0
+uwifi-hald: radio ready, entering the bridge loop
+
+# net80211 + WPA2 + DHCP
+ifconfig wlan0 create wlandev uwifi0
+ifconfig wlan0 up
+wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant.conf
+ifconfig wlan0
+        ...
+        status: associated
+dhclient wlan0
+
+# data path
+ping -c 20 <ap-address>
+        20 packets transmitted, 20 packets received, 0.0% packet loss
+iperf3 -c <ap-address> -t 30
+        [SUM]   0.00-30.00  sec  <bytes>  <rate>  sender
+```
+
+Lines that are easy to misread:
+
+| Console line | Meaning | What to do |
+|---|---|---|
+| `failed to get tx report from firmware` | A frame that asked for a transmit status did not get its C2H report before the 500 ms purge. Only management frames ask now. | An occasional line is benign; a steady stream means the report path is broken. |
+| `[usb] xfer timeout type=... submits=... done=... evt_loops=...` | A USB transfer did not complete inside its timeout. The counters separate "the event thread is not receiving completions" from "the event thread itself is stuck". | Correlate with vendor register reads/writes. If it repeats, power-cycle the board before trusting any measurement. |
+| `wlan0: link state changed to ...` | net80211's own state machine, not the HAL. | Expected at association and at AP restart. |
+| `media: ... DS/1Mbps` in `ifconfig` | net80211's rate-control view, which has no feedback samples through this bridge yet. It is **not** the on-air rate; the firmware's rate adaptation chooses that. | Known limitation; read the on-air rate from the firmware's reports, not from `ifconfig`. |
+| `txlat: ...` | Transmit timeline dump. Printed on `SIGUSR1` and only when started with `UWIFI_TX_LAT=1`. | Diagnostic; keep it off for throughput runs. |
+
+Counters live under `hw.uwifi.*` (`sysctl hw.uwifi`).  In a healthy session
+`txdone_miss` stays small, `txq_full` does not grow during sustained traffic,
+and `tx_reaped` stays at or near zero - it is the lost-completion reaper, a
+safety net rather than a normal path.
+
 ## Build
 
 ```sh
