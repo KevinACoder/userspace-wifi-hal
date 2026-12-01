@@ -52,6 +52,23 @@ extern const struct ieee80211_ops rtw_ops;
 struct rtw_dev;
 struct rtw_debugfs;
 
+/*
+ * Port debug hooks (diagnostics only).  The FreeBSD daemon turns these on from
+ * its environment so a board run can observe the station/rate setup and force
+ * a descriptor rate without a debugfs filesystem; both are off by default and
+ * do not change the product path.
+ */
+extern bool rtw_debug_verbose;
+void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate);
+
+/* Firmware-reported transmit state, for the board A/B: the RA-chosen rate
+ * histogram and the per-frame ack/fail counts from the TX reports. */
+#define RTW_DEBUG_RATE_SLOTS	32
+extern u32 rtw_debug_rate_hist[RTW_DEBUG_RATE_SLOTS];
+extern u32 rtw_debug_tx_ok;
+extern u32 rtw_debug_tx_fail;
+void rtw_debug_dump_stats(struct rtw_dev *rtwdev);
+
 enum rtw_hci_type {
 	RTW_HCI_TYPE_PCIE,
 	RTW_HCI_TYPE_USB,

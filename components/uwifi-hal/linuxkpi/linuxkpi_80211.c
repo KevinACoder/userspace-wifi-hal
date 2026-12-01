@@ -3079,6 +3079,33 @@ lkpi80211_drv_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 }
 
 /*
+ * Fill the station's negotiated capabilities before it associates.  mac80211
+ * derives these from the association response and puts them in the station
+ * record before AUTH -> ASSOC; the driver's firmware rate-adaptation table is
+ * built from that record at the ASSOC step.  A record left at zero (the shape
+ * a station created without this seam has) makes rtw88 compute an empty
+ * ra_mask, and every data frame then goes out at the basic rate.
+ */
+int
+lkpi80211_drv_sta_caps(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
+    const struct lkpi80211_sta_caps *caps)
+{
+	struct ieee80211_link_sta *link;
+
+	if (hw == NULL || sta == NULL || caps == NULL)
+		return (-EINVAL);
+	link = &sta->deflink;
+	link->supp_rates[NL80211_BAND_2GHZ] = caps->supp_rates;
+	link->ht_cap.ht_supported = (caps->ht_cap != 0 && caps->ht_mcs != 0);
+	link->ht_cap.cap = caps->ht_cap;
+	link->ht_cap.ampdu_factor = caps->ampdu_factor & 0x3;
+	link->ht_cap.ampdu_density = caps->ampdu_density & 0x7;
+	link->ht_cap.mcs.rx_mask[0] = (u8)(caps->ht_mcs & 0xff);
+	link->rx_nss = caps->rx_nss != 0 ? caps->rx_nss : 1;
+	return (0);
+}
+
+/*
  * The association step of the station ladder (AUTH -> ASSOC), driven where the
  * association actually completes - the seam's joined notification.  Split from
  * the upload step above because the two happen at different moments: mac80211

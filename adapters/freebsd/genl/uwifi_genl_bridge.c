@@ -61,6 +61,15 @@ struct uwifi_bridge {
 	int			started;
 	int			stop;
 	int			debug;
+	/*
+	 * Whether data frames ask the HAL for a per-frame TX status report.
+	 * Always requesting it (the default) is what the product path does;
+	 * UWIFI_TX_STATUS_DATA=0 turns it off for data frames only, for the
+	 * throughput A/B of that per-frame firmware report (management frames
+	 * keep it: the completion-reaper attribution showed the reaper depends
+	 * on the report path there).
+	 */
+	int			tx_status_data;
 };
 
 static struct uwifi_bridge g_bridge;
@@ -286,7 +295,9 @@ bridge_tx(struct uwifi_genl_event *ev)
 	memset(info, 0, sizeof(*info));
 	info->control.rates[0].idx = rate_idx_from_dot11(ev->rate);
 	info->control.rates[0].count = 1;
-	info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
+	if (g_bridge.tx_status_data ||
+	    (ev->flags & UWIFI_TX_F_MGMT) != 0)
+		info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
 	uwifi_bridge_cb(skb)->cookie = ev->cookie;
 	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
 	if (g_bridge.debug) {
@@ -393,19 +404,45 @@ bridge_handle(struct uwifi_genl_event *ev)
 		stat_inc(&g_bridge.stats.bss);
 		bridge_bss(ev);
 		break;
-	case UWIFI_EVT_STA_ADD:
+	case UWIFI_EVT_STA_ADD: {
+		/*
+		 * The kernel net80211 node owns the negotiated rate set and HT
+		 * capabilities; hand them to the station record before the
+		 * association step, exactly where mac80211 would have them.
+		 * Without this the driver's firmware rate-adaptation table is
+		 * built from an empty station and data frames fall back to the
+		 * basic rate.
+		 */
+		struct lkpi80211_sta_caps caps;
+
 		stat_inc(&g_bridge.stats.sta_add);
-		if (g_bridge.vif != NULL) {
-			g_bridge.sta = lkpi80211_drv_sta_add(g_bridge.hw,
-			    g_bridge.vif, ev->mac, 1);
-			if (g_bridge.sta != NULL) {
-				lkpi80211_drv_sta_assoc(g_bridge.hw,
-				    g_bridge.vif, g_bridge.sta, 1);
-				lkpi80211_drv_sta_authorized(g_bridge.hw,
-				    g_bridge.vif, g_bridge.sta);
-			}
+		if (g_bridge.vif == NULL)
+			break;
+		memset(&caps, 0, sizeof(caps));
+		caps.supp_rates = ev->sta_rates;
+		caps.ht_cap = ev->ht_cap;
+		caps.ht_mcs = ev->ht_mcs;
+		caps.ampdu_factor = ev->ht_param & 0x3;
+		caps.ampdu_density = (ev->ht_param >> 2) & 0x7;
+		caps.rx_nss = 1;
+		if (g_bridge.debug)
+			fprintf(stderr,
+			    "bridge: STA_ADD aid=%u rates=0x%x ht_cap=0x%x "
+			    "mcs=0x%x param=0x%x\n", ev->aid,
+			    (unsigned)ev->sta_rates, (unsigned)ev->ht_cap,
+			    (unsigned)ev->ht_mcs, (unsigned)ev->ht_param);
+		g_bridge.sta = lkpi80211_drv_sta_add(g_bridge.hw,
+		    g_bridge.vif, ev->mac, ev->aid);
+		if (g_bridge.sta != NULL) {
+			lkpi80211_drv_sta_caps(g_bridge.hw, g_bridge.sta,
+			    &caps);
+			lkpi80211_drv_sta_assoc(g_bridge.hw, g_bridge.vif,
+			    g_bridge.sta, ev->aid);
+			lkpi80211_drv_sta_authorized(g_bridge.hw,
+			    g_bridge.vif, g_bridge.sta);
 		}
 		break;
+	}
 	default:
 		break;
 	}
@@ -417,6 +454,13 @@ uwifi_genl_bridge_register(void)
 {
 	memset(&g_bridge, 0, sizeof(g_bridge));
 	g_bridge.debug = getenv("UWIFI_BRIDGE_DEBUG") != NULL;
+	g_bridge.tx_status_data = 1;
+	{
+		const char *v = getenv("UWIFI_TX_STATUS_DATA");
+
+		if (v != NULL && v[0] == '0')
+			g_bridge.tx_status_data = 0;
+	}
 	lkpi80211_bridge_register(&uwifi_bridge_ops, NULL);
 	return (0);
 }

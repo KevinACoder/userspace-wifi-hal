@@ -222,6 +222,12 @@ static void rtw_tx_report_tx_status(struct rtw_dev *rtwdev,
 	struct ieee80211_tx_info *info;
 
 	info = IEEE80211_SKB_CB(skb);
+	if (rtw_debug_verbose) {
+		if (acked)
+			rtw_debug_tx_ok++;
+		else
+			rtw_debug_tx_fail++;
+	}
 	ieee80211_tx_info_clear_status(info);
 	if (acked)
 		info->flags |= IEEE80211_TX_STAT_ACK;

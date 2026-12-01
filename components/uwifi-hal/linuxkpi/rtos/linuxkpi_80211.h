@@ -236,6 +236,26 @@ void	lkpi80211_tx_kick_defer(struct ieee80211_hw *hw);
  * drv_sta_free winds down a station that never associated. */
 struct ieee80211_sta *lkpi80211_drv_sta_add(struct ieee80211_hw *hw,
 	    struct ieee80211_vif *vif, const u8 addr[6], u16 aid);
+
+/*
+ * The peer's negotiated capabilities, as mac80211 learns them from the
+ * association response.  In this port they come from the kernel net80211 node
+ * over the uwifi tunnel; a station whose record stays zeroed makes the driver
+ * build an empty firmware rate-adaptation table (measured on the board as
+ * every data frame falling back to the basic rate).  Apply it between
+ * drv_sta_add and drv_sta_assoc: the AUTH -> ASSOC step is where the driver
+ * prepares that table.
+ */
+struct lkpi80211_sta_caps {
+	uint32_t	supp_rates;	/* mac80211 supp_rates bitmask, 2.4 GHz */
+	uint16_t	ht_cap;		/* IEEE80211_HT_CAP_* */
+	uint32_t	ht_mcs;		/* bit n = MCS n; 0 disables HT */
+	uint8_t		ampdu_factor;	/* 0..3, as in the HT capabilities */
+	uint8_t		ampdu_density;	/* 0..7 */
+	uint8_t		rx_nss;		/* 0 means one spatial stream */
+};
+int	lkpi80211_drv_sta_caps(struct ieee80211_hw *hw,
+	    struct ieee80211_sta *sta, const struct lkpi80211_sta_caps *caps);
 int	lkpi80211_drv_sta_assoc(struct ieee80211_hw *hw,
 	    struct ieee80211_vif *vif, struct ieee80211_sta *sta, u16 aid);
 int	lkpi80211_drv_sta_authorized(struct ieee80211_hw *hw,

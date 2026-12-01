@@ -36,6 +36,10 @@ struct uwifi_genl_event {
 	uint32_t	dwell;
 	uint16_t	rate;
 	uint16_t	aid;
+	uint16_t	sta_rates;	/* STA_ADD: mac80211 supp_rates bitmask */
+	uint16_t	ht_cap;		/* STA_ADD: IEEE80211_HT_CAP_* */
+	uint32_t	ht_mcs;		/* STA_ADD: MCS rx_mask, bit n = MCS n */
+	uint8_t		ht_param;	/* STA_ADD: ni_htparam */
 	uint8_t		vif_type;
 	uint8_t		state;
 	uint8_t		mac[6];

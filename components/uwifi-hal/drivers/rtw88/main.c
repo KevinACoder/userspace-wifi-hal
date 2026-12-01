@@ -25,6 +25,35 @@ bool rtw_disable_lps_deep_mode;
 EXPORT_SYMBOL(rtw_disable_lps_deep_mode);
 bool rtw_bf_support = true;
 unsigned int rtw_debug_mask;
+bool rtw_debug_verbose;
+
+void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate)
+{
+	rtwdev->dm_info.fix_rate = rate;
+}
+
+u32 rtw_debug_rate_hist[RTW_DEBUG_RATE_SLOTS];
+u32 rtw_debug_tx_ok;
+u32 rtw_debug_tx_fail;
+
+/* Called from the daemon's stats dump (SIGUSR1) while a test is running. */
+void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
+{
+	int i;
+
+	if (!rtw_debug_verbose)
+		return;
+	rtw_info(rtwdev, "txrpt ok=%u fail=%u\n", rtw_debug_tx_ok,
+		 rtw_debug_tx_fail);
+	for (i = 0; i < RTW_DEBUG_RATE_SLOTS; i++) {
+		if (rtw_debug_rate_hist[i] != 0)
+			rtw_info(rtwdev, "ra_rate[%d]=%u\n", i,
+				 rtw_debug_rate_hist[i]);
+	}
+	memset(rtw_debug_rate_hist, 0, sizeof(rtw_debug_rate_hist));
+	rtw_debug_tx_ok = 0;
+	rtw_debug_tx_fail = 0;
+}
 EXPORT_SYMBOL(rtw_debug_mask);
 /* EDCCA is enabled during normal behavior. For debugging purpose in
  * a noisy environment, it can be disabled via edcca debugfs. Because
@@ -1325,6 +1354,18 @@ void rtw_update_sta_info(struct rtw_dev *rtwdev, struct rtw_sta_info *si,
 	si->vht_enable = is_vht_enable;
 	si->ra_mask = ra_mask;
 	si->rate_id = rate_id;
+
+	if (rtw_debug_verbose)
+		rtw_info(rtwdev,
+		    "sta %pM caps supp=0x%x ht=%u mcs0=0x%x mcs1=0x%x "
+		    "ra_mask=0x%llx rate_id=%u bw=%u sgi=%d set=0x%x\n",
+		    sta->addr,
+		    sta->deflink.supp_rates[NL80211_BAND_2GHZ],
+		    sta->deflink.ht_cap.ht_supported,
+		    sta->deflink.ht_cap.mcs.rx_mask[0],
+		    sta->deflink.ht_cap.mcs.rx_mask[1],
+		    (unsigned long long)ra_mask, rate_id, bw_mode,
+		    is_support_sgi, wireless_set);
 
 	rtw_fw_send_ra_info(rtwdev, si, reset_ra_mask);
 }

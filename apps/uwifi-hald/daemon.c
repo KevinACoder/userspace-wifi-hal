@@ -135,11 +135,33 @@ uwifi_daemon_run(const char *fw_dir)
 		uwifi_libusb_close(usb);
 		return (1);
 	}
+	/*
+	 * Port diagnostics (off unless the environment asks for them):
+	 * UWIFI_HAL_VERBOSE prints the station/rate setup at association,
+	 * UWIFI_FIX_RATE pins data frames to one descriptor rate for A/B.
+	 */
+	{
+		const char *verbose = getenv("UWIFI_HAL_VERBOSE");
+		const char *fix = getenv("UWIFI_FIX_RATE");
+
+		rtw_debug_verbose = (verbose != NULL);
+		if (fix != NULL) {
+			unsigned long rate = strtoul(fix, NULL, 0);
+
+			rtw_set_fix_rate_debug((struct rtw_dev *)hw->priv,
+			    (u8)rate);
+			fprintf(stderr, "debug: fix_rate=%lu verbose=%d\n",
+			    rate, rtw_debug_verbose);
+		} else if (rtw_debug_verbose) {
+			fprintf(stderr, "debug: verbose on\n");
+		}
+	}
 	fprintf(stderr, "uwifi-hald: radio ready, entering the bridge loop\n");
 	while (!g_stop) {
 		if (g_stats) {
 			g_stats = 0;
 			uwifi_genl_bridge_dump_stats();
+			rtw_debug_dump_stats((struct rtw_dev *)hw->priv);
 		}
 		uwifi_genl_bridge_poll(100);
 	}

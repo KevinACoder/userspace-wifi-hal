@@ -412,23 +412,96 @@ uwifi_evt_bss(struct uwifi_softc *sc, struct ieee80211vap *vap)
 	uwifi_evt_note(sc, ok);
 }
 
+/*
+ * The station's negotiated legacy rate set, in the mac80211 supp_rates
+ * bitmask form the userspace driver consumes: 2.4 GHz order, bit 0 = 1 Mbit/s
+ * through bit 11 = 54 Mbit/s.  net80211 stores rates in 500 kbit/s units with
+ * the basic flag in the top bit; an unnamed rate is skipped, never guessed.
+ */
+static uint16_t
+uwifi_rates_to_mask(const struct ieee80211_rateset *rs)
+{
+	uint16_t mask = 0;
+	int i;
+
+	for (i = 0; i < rs->rs_nrates; i++) {
+		switch (rs->rs_rates[i] & IEEE80211_RATE_VAL) {
+		case 2:		mask |= 1U << 0; break;	/* 1 Mbit/s */
+		case 4:		mask |= 1U << 1; break;	/* 2 */
+		case 11:	mask |= 1U << 2; break;	/* 5.5 */
+		case 22:	mask |= 1U << 3; break;	/* 11 */
+		case 12:	mask |= 1U << 4; break;	/* 6 */
+		case 18:	mask |= 1U << 5; break;	/* 9 */
+		case 24:	mask |= 1U << 6; break;	/* 12 */
+		case 36:	mask |= 1U << 7; break;	/* 18 */
+		case 48:	mask |= 1U << 8; break;	/* 24 */
+		case 72:	mask |= 1U << 9; break;	/* 36 */
+		case 96:	mask |= 1U << 10; break;	/* 48 */
+		case 108:	mask |= 1U << 11; break;	/* 54 */
+		default:	break;
+		}
+	}
+	return (mask);
+}
+
+/* Negotiated HT MCS set as a bitmask: bit n = MCS n (0..31). */
+static uint32_t
+uwifi_ht_mcs_mask(const struct ieee80211_htrateset *htrs)
+{
+	uint32_t mask = 0;
+	int i;
+
+	for (i = 0; i < htrs->rs_nrates; i++) {
+		uint8_t mcs = htrs->rs_rates[i] & IEEE80211_RATE_VAL;
+
+		if (mcs < 32)
+			mask |= 1U << mcs;
+	}
+	return (mask);
+}
+
+/*
+ * Tell the userspace HAL about a station.  For STA_ADD this carries the whole
+ * negotiated capability set: without it the driver builds its firmware
+ * rate-adaptation table from an empty station and every data frame falls back
+ * to the basic rate (measured: board->AP TCP at 1 Mbit/s, 2026-12-01).
+ */
 static void
 uwifi_evt_sta(struct uwifi_softc *sc, uint8_t cmd, struct ieee80211_node *ni)
 {
 	struct nl_writer nw;
 	struct nl_writer *w;
+	uint16_t rates, htcap = 0;
+	uint32_t mcs = 0;
+	uint8_t htparam = 0;
+	bool ht = false;
 	bool ok = false;
 
 	if (ni == NULL) {
 		uwifi_evt_note(sc, false);
 		return;
 	}
-	w = uwifi_evt_begin(sc, cmd, &nw, 16 + 2 * (NLA_HDRLEN + 8));
+	rates = uwifi_rates_to_mask(&ni->ni_rates);
+	if ((ni->ni_flags & IEEE80211_NODE_HT) != 0 &&
+	    ni->ni_htrates.rs_nrates > 0) {
+		htcap = ni->ni_htcap;
+		htparam = ni->ni_htparam;
+		mcs = uwifi_ht_mcs_mask(&ni->ni_htrates);
+		/* No usable MCS: report the station as legacy, never as HT. */
+		ht = (mcs != 0);
+	}
+	w = uwifi_evt_begin(sc, cmd, &nw, 96);
 	if (w == NULL) {
 		uwifi_evt_note(sc, false);
 		return;
 	}
 	nlattr_add(w, UWIFI_ATTR_MAC, 6, ni->ni_macaddr);
+	nlattr_add_u16(w, UWIFI_ATTR_AID,
+	    (uint16_t)(ni->ni_associd & 0x3fff));
+	nlattr_add_u16(w, UWIFI_ATTR_STA_RATES, rates);
+	nlattr_add_u16(w, UWIFI_ATTR_HT_CAP, ht ? htcap : 0);
+	nlattr_add_u32(w, UWIFI_ATTR_HT_MCS, ht ? mcs : 0);
+	nlattr_add_u8(w, UWIFI_ATTR_HT_PARAM, ht ? htparam : 0);
 	nlattr_add_u16(w, UWIFI_ATTR_RATE, 0);
 	ok = uwifi_evt_end(w);
 	uwifi_evt_note(sc, ok);

@@ -17,7 +17,9 @@
  *       START       the driver should start the HAL
  *       STOP
  *       BSS         association state/bssid/aid changed
- *       STA_ADD/REMOVE  a station was associated/removed
+ *       STA_ADD/REMOVE  a station was associated/removed; STA_ADD also
+ *                       carries the negotiated rate/HT capability set
+ *                       (version 3)
  *
  *   user -> kernel (commands):
  *       ATTACH      the daemon is up and owns the radio (mac)
@@ -36,7 +38,7 @@
 #define UWIFI_GENL_H
 
 #define UWIFI_GENL_NAME		"uwifi"
-#define UWIFI_GENL_VERSION	2
+#define UWIFI_GENL_VERSION	3
 #define UWIFI_GENL_MCGRP	"events"
 
 enum uwifi_genl_cmd {
@@ -99,6 +101,18 @@ enum uwifi_genl_attr {
 	UWIFI_ATTR_DWELL,	/* u32 TU */
 	UWIFI_ATTR_SEQ,		/* u16 */
 	UWIFI_ATTR_NCHANS,	/* u8 */
+	/*
+	 * Station capability set, carried on STA_ADD (version 3).  The kernel
+	 * net80211 node owns the negotiated rates and HT capabilities; the
+	 * userspace HAL's driver records them exactly as mac80211 would, so the
+	 * firmware rate-adaptation table is built from the real peer rather
+	 * than from an empty station.
+	 */
+	UWIFI_ATTR_STA_RATES,	/* u16 mac80211 supp_rates bitmask, 2.4 GHz */
+	UWIFI_ATTR_HT_CAP,	/* u16 IEEE80211_HT_CAP_* (ni_htcap) */
+	UWIFI_ATTR_HT_MCS,	/* u32 MCS rx_mask, bit n = MCS n */
+	UWIFI_ATTR_HT_PARAM,	/* u8 ni_htparam: bits0-1 max A-MPDU exp,
+				 * bits2-4 MPDU density */
 	__UWIFI_ATTR_MAX,
 };
 #define UWIFI_ATTR_MAX	(__UWIFI_ATTR_MAX - 1)

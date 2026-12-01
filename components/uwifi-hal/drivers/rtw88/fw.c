@@ -195,6 +195,8 @@ legacy:
 
 	si->ra_report.desc_rate = rate;
 	si->ra_report.bit_rate = bit_rate;
+	if (rtw_debug_verbose && rate < RTW_DEBUG_RATE_SLOTS)
+		rtw_debug_rate_hist[rate]++;
 
 	sta->deflink.agg.max_rc_amsdu_len = get_max_amsdu_len(bit_rate);
 }

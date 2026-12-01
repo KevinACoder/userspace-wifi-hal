@@ -406,6 +406,18 @@ uwifi_genl_parse_event(struct nlmsghdr *nh, struct uwifi_genl_event *ev)
 	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_AID);
 	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
 		ev->aid = *(uint16_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_STA_RATES);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
+		ev->sta_rates = *(uint16_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_HT_CAP);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
+		ev->ht_cap = *(uint16_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_HT_MCS);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 4)
+		ev->ht_mcs = *(uint32_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_HT_PARAM);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 1)
+		ev->ht_param = *(uint8_t *)UWIFI_NLA_DATA(a);
 	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_MAC);
 	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 6)
 		memcpy(ev->mac, UWIFI_NLA_DATA(a), 6);
