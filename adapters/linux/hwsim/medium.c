@@ -30,6 +30,7 @@
 #include <net/mac80211.h>
 
 #include "linuxkpi_80211.h"
+#include "lkpi_txlat.h"
 #include "skbuff_pool.h"
 #include "mac80211_hwsim.h"
 #include "genl.h"
@@ -104,6 +105,14 @@ struct uwifi_hwsim {
 	    small_other;
 	uint64_t pend_added, pend_completed, pend_swept, pend_drop_full;
 	size_t pend_max;
+	/* The spacing between consecutive data frames: the medium cannot change
+	 * how fast the kernel offers frames, so this is the number that tells
+	 * "the pipeline is slow, frames arrive in bursts and wait" apart from
+	 * "the sender is slow, frames arrive an ACK interval apart".  Log2
+	 * millisecond buckets; gap_n counts the intervals. */
+	uint64_t gap_n;
+	uint64_t gap_bucket[8];
+	uint64_t gap_last_ms;
 };
 
 static uint64_t
@@ -184,6 +193,25 @@ medium_tx_info(struct uwifi_hwsim *m, const struct tx_pending *p, bool acked)
 	free(msg);
 }
 
+/* Bucket the arrival spacing of data frames (log2 milliseconds). */
+static void
+medium_count_gap(struct uwifi_hwsim *m, uint64_t now)
+{
+	uint64_t d;
+	unsigned int idx = 0;
+
+	if (m->gap_last_ms != 0) {
+		d = now - m->gap_last_ms;
+		while (d > 1u && idx < 7u) {
+			d >>= 1;
+			idx++;
+		}
+		m->gap_n++;
+		m->gap_bucket[idx]++;
+	}
+	m->gap_last_ms = now;
+}
+
 /* Count a frame on its way to the driver, by what it is.  Beacons are the
  * AP's own 10 Hz traffic and never carry a completion the medium waits for;
  * mixing them into the unicast numbers would let a perfectly served beacon
@@ -215,6 +243,7 @@ medium_count_tx(struct uwifi_hwsim *m, const uint8_t *data, size_t len)
 	case 2:
 		m->tx_data++;
 		m->data_bytes += len;
+		medium_count_gap(m, now_ms());
 		if (len < 256) {
 			m->data_lt256++;
 			if (subtype == 4)
@@ -425,6 +454,12 @@ medium_frame_from_radio(struct uwifi_hwsim *m,
 	if (p.noack)
 		m->tx_noack++;
 
+	/* Frames the medium is going to answer for also carry the timeline's
+	 * first stamp: the point where the kernel's frame reached this process.
+	 * The driver's PUSH/SUBMIT/URB_DONE marks and the completion's finish()
+	 * then describe the whole per-frame service time (UWIFI_TX_LAT=1). */
+	if (!p.noack)
+		lkpi_txlat_mark(skb, LKPI_TXLAT_REQUEST);
 	lkpi80211_drv_tx(m->hw, m->vif, sta, skb);
 	if (hwsim_debug)
 		fprintf(stderr, "hwsim: drv_tx returned for frame len=%zu\n", len);
@@ -517,6 +552,7 @@ uwifi_hwsim_tx_complete(struct uwifi_hwsim *m, struct sk_buff *skb)
 	if (found) {
 		if (hwsim_debug)
 			fprintf(stderr, "hwsim: tx done acked=%d\n", acked);
+		lkpi_txlat_finish(skb);
 		medium_tx_info(m, &p, acked);
 	}
 }
@@ -693,8 +729,10 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	uint64_t data_bytes, data_lt256, data_lt600, data_lt1200, data_ge1200;
 	uint64_t small_uc, small_mc, small_data, small_null, small_qos_data;
 	uint64_t small_qos_null, small_other;
+	uint64_t gap_n, gap_bucket[8];
 	size_t pend_cur, pend_max, peers;
 	bool peer_sta;
+	unsigned int i;
 
 	if (m == NULL || out == NULL)
 		return;
@@ -719,6 +757,9 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	small_qos_data = m->small_qos_data;
 	small_qos_null = m->small_qos_null;
 	small_other = m->small_other;
+	gap_n = m->gap_n;
+	for (i = 0; i < 8u; i++)
+		gap_bucket[i] = m->gap_bucket[i];
 	pend_added = m->pend_added;
 	pend_completed = m->pend_completed;
 	pend_swept = m->pend_swept;
@@ -748,6 +789,9 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	    " small_data=%" PRIu64 " small_null=%" PRIu64
 	    " small_qos_data=%" PRIu64 " small_qos_null=%" PRIu64
 	    " small_other=%" PRIu64
+	    " gap_n=%" PRIu64 " gap_lt1=%" PRIu64 " gap_1_2=%" PRIu64
+	    " gap_2_4=%" PRIu64 " gap_4_8=%" PRIu64 " gap_8_16=%" PRIu64
+	    " gap_16_32=%" PRIu64 " gap_32_64=%" PRIu64 " gap_ge64=%" PRIu64
 	    " pend_add=%" PRIu64 " pend_done=%" PRIu64
 	    " pend_swept=%" PRIu64 " pend_drop=%" PRIu64
 	    " pend_cur=%zu pend_max=%zu peers=%zu peer_sta=%d"
@@ -759,6 +803,9 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	    tx_noack, data_bytes, data_lt256, data_lt600, data_lt1200,
 	    data_ge1200, small_uc, small_mc, small_data, small_null,
 	    small_qos_data, small_qos_null, small_other,
+	    gap_n, gap_bucket[0], gap_bucket[1], gap_bucket[2],
+	    gap_bucket[3], gap_bucket[4], gap_bucket[5], gap_bucket[6],
+	    gap_bucket[7],
 	    pend_added, pend_completed, pend_swept, pend_drop_full,
 	    pend_cur, pend_max, peers, peer_sta ? 1 : 0,
 	    done, scan, inflight, unacked, purges,
@@ -767,6 +814,18 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	    pool.fail_hdr, pool.fail_small, pool.fail_large,
 	    pool.alloc_fail, pool.double_free);
 	fflush(out);
+
+	/*
+	 * The per-frame service time, when the diagnostic is on: the histogram
+	 * covers the frames since the previous stats line, so the harness gets
+	 * one window's worth per SIGUSR1.  print() then reset() is what makes
+	 * each sample describe a finite interval; the counters that have to be
+	 * cumulative are the medium's own, already printed above.
+	 */
+	if (lkpi_txlat_enabled()) {
+		lkpi_txlat_print();
+		lkpi_txlat_reset();
+	}
 }
 
 int

@@ -27,6 +27,7 @@
 #include "linuxkpi_impl.h"
 #include "skbuff_pool.h"
 #include "linuxkpi_80211.h"
+#include "lkpi_txlat.h"
 #include "medium.h"
 
 #include "main.h"
@@ -272,13 +273,17 @@ run_hwsim(const char *fw_dir, const char *name)
 	{
 		const char *verbose = getenv("UWIFI_HAL_VERBOSE");
 		const char *rate_log = getenv("UWIFI_HWSIM_TX_RATE_LOG");
+		const char *tx_lat = getenv("UWIFI_TX_LAT");
 
 		if (verbose != NULL)
 			rtw_debug_verbose = true;
 		if (rate_log != NULL)
 			rtw_tx_rate_log = atoi(rate_log);
-		fprintf(stderr, "hwsim: verbose=%d tx_rate_log=%d\n",
-		    rtw_debug_verbose ? 1 : 0, rtw_tx_rate_log);
+		if (tx_lat != NULL && atoi(tx_lat) != 0)
+			lkpi_txlat_enable(1);
+		fprintf(stderr, "hwsim: verbose=%d tx_rate_log=%d tx_lat=%d\n",
+		    rtw_debug_verbose ? 1 : 0, rtw_tx_rate_log,
+		    lkpi_txlat_enabled() ? 1 : 0);
 	}
 	for (i = 0; i < 100; i++) {
 		if (hw->wiphy != NULL &&
