@@ -38,6 +38,7 @@
 #define TX_PENDING_MAX		256
 #define TX_STATUS_TIMEOUT_MS	300
 #define HWSIM_FRAME_MAX		2400
+#define PEER_MAX		4
 
 static int hwsim_debug;
 
@@ -50,6 +51,16 @@ struct tx_pending {
 	bool noack;
 };
 
+/* One associated client of the AP role.  The kernel mac80211 owns the real
+ * station; this record is what the user-space driver needs to transmit to it
+ * (mac_id, rate set, AID) - the same information a hardware driver gets from
+ * its association firmware event. */
+struct medium_peer {
+	uint8_t addr[6];
+	struct ieee80211_sta *sta;
+	uint16_t aid;
+};
+
 struct uwifi_hwsim {
 	struct uwifi_genl *genl;
 	struct ieee80211_hw *hw;
@@ -58,10 +69,15 @@ struct uwifi_hwsim {
 	char name[64];
 	uint32_t freq;
 	bool started;
+	bool ap_vif;
+	bool peer_sta;
 
 	pthread_mutex_t lock;
 	struct tx_pending pending[TX_PENDING_MAX];
 	size_t n_pending;
+
+	struct medium_peer peers[PEER_MAX];
+	size_t n_peers;
 
 	/* The diagnostic counters of the SIGUSR1 line.  They split the frame
 	 * path by the question each one answers: what the kernel asked the
@@ -74,6 +90,18 @@ struct uwifi_hwsim {
 	 * linuxkpi side) and the pair is what the two counters separate. */
 	uint64_t tx_total, tx_mgmt, tx_data, tx_beacon, tx_ctrl;
 	uint64_t tx_noack, tx_short;
+	/* Data-frame length census: the AP's per-frame rate is not what limits
+	 * its TCP throughput when the frames themselves arrive small, and the
+	 * two causes (rate collapse vs sender segment size) look the same in a
+	 * throughput number.  Bytes and four buckets separate them. */
+	uint64_t data_bytes, data_lt256, data_lt600, data_lt1200, data_ge1200;
+	/* The small data frames, by subtype and unicast/multicast: during the
+	 * AP-3 run hundreds of them per second shared the transmit pipeline with
+	 * the full-size data frames, and only the subtype says whether they are
+	 * TCP ACKs (QoS data 8), power-save nulls (4/12) or broadcast traffic. */
+	uint64_t small_uc, small_mc;
+	uint64_t small_data, small_null, small_qos_data, small_qos_null,
+	    small_other;
 	uint64_t pend_added, pend_completed, pend_swept, pend_drop_full;
 	size_t pend_max;
 };
@@ -186,10 +214,111 @@ medium_count_tx(struct uwifi_hwsim *m, const uint8_t *data, size_t len)
 		break;
 	case 2:
 		m->tx_data++;
+		m->data_bytes += len;
+		if (len < 256) {
+			m->data_lt256++;
+			if (subtype == 4)
+				m->small_null++;
+			else if (subtype == 8)
+				m->small_qos_data++;
+			else if (subtype == 12)
+				m->small_qos_null++;
+			else if (subtype == 0)
+				m->small_data++;
+			else
+				m->small_other++;
+			if (data[4] & 1)
+				m->small_mc++;
+			else
+				m->small_uc++;
+		} else if (len < 600)
+			m->data_lt600++;
+		else if (len < 1200)
+			m->data_lt1200++;
+		else
+			m->data_ge1200++;
 		break;
 	default:
 		break;
 	}
+}
+
+static int
+medium_peer_find(struct uwifi_hwsim *m, const uint8_t addr[6])
+{
+	size_t i;
+
+	for (i = 0; i < m->n_peers; i++)
+		if (memcmp(m->peers[i].addr, addr, 6) == 0)
+			return (int)i;
+	return -1;
+}
+
+/* The association response's fixed AID field: 24-byte header, capability (2),
+ * status (2), AID (2), bits 0-13. */
+static uint16_t
+medium_assoc_aid(const uint8_t *data, size_t len)
+{
+	if (len < 30)
+		return 0;
+	return (uint16_t)((data[28] | (uint16_t)data[29] << 8) & 0x3fff);
+}
+
+/*
+ * The AP client's station record.  In the station role the peer is the AP and
+ * the kernel's own state is enough; in the AP role every client is a peer the
+ * user-space driver has to know, or rtw88's data path takes its "no station"
+ * branch and transmits at the fixed fallback rate (tx.c, rtw_tx_data_pkt_info:
+ * `if (!sta) goto out` with rate = DESC_RATE6M).  The gate has one client, an
+ * HT 1SS station, so the capability set below is the one the FreeBSD bridge
+ * uploads for the same class of peer; parsing the ASSOC request IEs for an
+ * unknown client is recorded as future work, not done here.
+ */
+static struct ieee80211_sta *
+medium_peer_ensure(struct uwifi_hwsim *m, const uint8_t addr[6], uint16_t aid)
+{
+	struct lkpi80211_sta_caps caps;
+	struct medium_peer *peer;
+	struct ieee80211_sta *sta;
+	int idx;
+
+	if (!m->peer_sta || m->hw == NULL || m->vif == NULL)
+		return NULL;
+	if (memcmp(m->mac, addr, 6) == 0)
+		return NULL;
+	idx = medium_peer_find(m, addr);
+	if (idx >= 0)
+		return m->peers[idx].sta;
+	if (m->n_peers >= PEER_MAX)
+		return NULL;
+	peer = &m->peers[m->n_peers];
+	memset(peer, 0, sizeof(*peer));
+	memcpy(peer->addr, addr, 6);
+	peer->aid = aid != 0 ? aid : 1;
+	sta = lkpi80211_drv_sta_add(m->hw, m->vif, addr, peer->aid);
+	if (sta == NULL) {
+		fprintf(stderr, "hwsim: peer station add failed for "
+		    "%02x:%02x:%02x:%02x:%02x:%02x\n",
+		    addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+		return NULL;
+	}
+	peer->sta = sta;
+	memset(&caps, 0, sizeof(caps));
+	caps.supp_rates = 0xfff;	/* 1..54 Mbit/s in 2.4 GHz band order */
+	caps.ht_cap = 0x2c;		/* LDPC, SGI-20: the negotiated 8812AU set */
+	caps.ht_mcs = 0xff;		/* MCS0..7, one spatial stream */
+	caps.ampdu_factor = 1;
+	caps.ampdu_density = 0;
+	caps.rx_nss = 1;
+	(void)lkpi80211_drv_sta_caps(m->hw, sta, &caps);
+	(void)lkpi80211_drv_sta_assoc(m->hw, m->vif, sta, peer->aid);
+	(void)lkpi80211_drv_sta_authorized(m->hw, m->vif, sta);
+	m->n_peers++;
+	fprintf(stderr, "hwsim: peer station "
+	    "%02x:%02x:%02x:%02x:%02x:%02x aid=%u\n",
+	    addr[0], addr[1], addr[2], addr[3], addr[4], addr[5],
+	    (unsigned)peer->aid);
+	return sta;
 }
 
 /* A frame from the kernel radio: tune, hand it to the HAL driver, remember
@@ -202,6 +331,7 @@ medium_frame_from_radio(struct uwifi_hwsim *m,
 	struct hwsim_tx_rate rates[IEEE80211_TX_MAX_RATES];
 	struct tx_pending p;
 	struct sk_buff *skb;
+	struct ieee80211_sta *sta = NULL;
 	const uint8_t *data;
 	uint32_t freq;
 	uint16_t fc;
@@ -237,6 +367,30 @@ medium_frame_from_radio(struct uwifi_hwsim *m,
 	p.noack = (p.flags & HWSIM_TX_CTL_NO_ACK) != 0 || (data[4] & 1);
 	p.sent_ms = now_ms();
 
+	/*
+	 * AP role: a unicast frame to a client is a frame to a station the
+	 * user-space driver must know, or rtw88 falls back to the fixed 6 Mbit/s
+	 * data rate.  The record is created on the association response (the
+	 * AID lives there) and looked up for everything after it; a data frame
+	 * that arrives first creates it with the default AID.
+	 */
+	if (m->peer_sta && !(data[4] & 1) && memcmp(&data[4], m->mac, 6) != 0) {
+		int idx = medium_peer_find(m, &data[4]);
+
+		if (idx >= 0) {
+			sta = m->peers[idx].sta;
+		} else if (ieee80211_is_assoc_resp((__le16)fc) ||
+		    ieee80211_is_reassoc_resp((__le16)fc) ||
+		    ieee80211_is_data((__le16)fc)) {
+			uint16_t aid = 0;
+
+			if (ieee80211_is_assoc_resp((__le16)fc) ||
+			    ieee80211_is_reassoc_resp((__le16)fc))
+				aid = medium_assoc_aid(data, len);
+			sta = medium_peer_ensure(m, &data[4], aid);
+		}
+	}
+
 	{
 		unsigned int headroom = m->hw->extra_tx_headroom;
 
@@ -271,7 +425,7 @@ medium_frame_from_radio(struct uwifi_hwsim *m,
 	if (p.noack)
 		m->tx_noack++;
 
-	lkpi80211_drv_tx(m->hw, m->vif, NULL, skb);
+	lkpi80211_drv_tx(m->hw, m->vif, sta, skb);
 	if (hwsim_debug)
 		fprintf(stderr, "hwsim: drv_tx returned for frame len=%zu\n", len);
 	if (p.noack)
@@ -478,12 +632,27 @@ uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
 		 * earlier radio gate was proven with.
 		 */
 		u8 vif_type = NL80211_IFTYPE_STATION;
+		const char *peer;
 
 		if (getenv("UWIFI_HWSIM_AP_VIF") != NULL)
 			vif_type = NL80211_IFTYPE_AP;
 		m->vif = lkpi80211_drv_vif_add(hw, vif_type, m->mac);
 		if (m->vif == NULL)
 			return -EIO;
+		m->ap_vif = (vif_type == NL80211_IFTYPE_AP);
+		/*
+		 * AP role: synthesize the client's station record from the
+		 * frames the kernel hands us (see medium_peer_ensure).  On by
+		 * default for the AP, because without it rtw88's data path has
+		 * no peer record and transmits at the fixed fallback rate;
+		 * UWIFI_HWSIM_PEER_STA=0 keeps the pre-fix path for an A/B.
+		 */
+		peer = getenv("UWIFI_HWSIM_PEER_STA");
+		m->peer_sta = m->ap_vif &&
+		    (peer == NULL || strcmp(peer, "0") != 0);
+		if (m->ap_vif)
+			fprintf(stderr, "hwsim: AP vif, peer station synthesis %s\n",
+			    m->peer_sta ? "on" : "off");
 	}
 	if ((r = medium_new_radio(m)) != 0)
 		return r;
@@ -521,7 +690,11 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	uint32_t rx_qlen = 0, inflight, unacked, purges;
 	uint64_t tx_total, tx_mgmt, tx_data, tx_beacon, tx_ctrl, tx_noack;
 	uint64_t tx_short, pend_added, pend_completed, pend_swept, pend_drop_full;
-	size_t pend_cur, pend_max;
+	uint64_t data_bytes, data_lt256, data_lt600, data_lt1200, data_ge1200;
+	uint64_t small_uc, small_mc, small_data, small_null, small_qos_data;
+	uint64_t small_qos_null, small_other;
+	size_t pend_cur, pend_max, peers;
+	bool peer_sta;
 
 	if (m == NULL || out == NULL)
 		return;
@@ -534,12 +707,26 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	tx_ctrl = m->tx_ctrl;
 	tx_short = m->tx_short;
 	tx_noack = m->tx_noack;
+	data_bytes = m->data_bytes;
+	data_lt256 = m->data_lt256;
+	data_lt600 = m->data_lt600;
+	data_lt1200 = m->data_lt1200;
+	data_ge1200 = m->data_ge1200;
+	small_uc = m->small_uc;
+	small_mc = m->small_mc;
+	small_data = m->small_data;
+	small_null = m->small_null;
+	small_qos_data = m->small_qos_data;
+	small_qos_null = m->small_qos_null;
+	small_other = m->small_other;
 	pend_added = m->pend_added;
 	pend_completed = m->pend_completed;
 	pend_swept = m->pend_swept;
 	pend_drop_full = m->pend_drop_full;
 	pend_cur = m->n_pending;
 	pend_max = m->pend_max;
+	peers = m->n_peers;
+	peer_sta = m->peer_sta;
 	pthread_mutex_unlock(&m->lock);
 
 	lkpi80211_completion_counters(&scan, &done);
@@ -554,16 +741,26 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	fprintf(out,
 	    "uwifi-stats: tx=%" PRIu64 " mgmt=%" PRIu64 " data=%" PRIu64
 	    " bcn=%" PRIu64 " ctrl=%" PRIu64 " short=%" PRIu64
-	    " noack=%" PRIu64 " pend_add=%" PRIu64 " pend_done=%" PRIu64
+	    " noack=%" PRIu64 " data_bytes=%" PRIu64 " data_lt256=%" PRIu64
+	    " data_lt600=%" PRIu64 " data_lt1200=%" PRIu64
+	    " data_ge1200=%" PRIu64
+	    " small_uc=%" PRIu64 " small_mc=%" PRIu64
+	    " small_data=%" PRIu64 " small_null=%" PRIu64
+	    " small_qos_data=%" PRIu64 " small_qos_null=%" PRIu64
+	    " small_other=%" PRIu64
+	    " pend_add=%" PRIu64 " pend_done=%" PRIu64
 	    " pend_swept=%" PRIu64 " pend_drop=%" PRIu64
-	    " pend_cur=%zu pend_max=%zu"
+	    " pend_cur=%zu pend_max=%zu peers=%zu peer_sta=%d"
 	    " lkpi_done=%u lkpi_scan=%u inflight=%u unacked=%u purges=%u"
 	    " rx_in=%u rx_refused=%u rx_drops=%u rx_frames=%u rx_qlen=%u"
 	    " pool_used=%u pool_high=%u heap=%u/%u fail_hdr=%u fail_small=%u"
 	    " fail_large=%u alloc_fail=%u double_free=%u\n",
 	    tx_total, tx_mgmt, tx_data, tx_beacon, tx_ctrl, tx_short,
-	    tx_noack, pend_added, pend_completed, pend_swept, pend_drop_full,
-	    pend_cur, pend_max,
+	    tx_noack, data_bytes, data_lt256, data_lt600, data_lt1200,
+	    data_ge1200, small_uc, small_mc, small_data, small_null,
+	    small_qos_data, small_qos_null, small_other,
+	    pend_added, pend_completed, pend_swept, pend_drop_full,
+	    pend_cur, pend_max, peers, peer_sta ? 1 : 0,
 	    done, scan, inflight, unacked, purges,
 	    rx_in, rx_refused, rx_drops, rx_frames, rx_qlen,
 	    pool.skb_used, pool.skb_high, pool.heap_hdr_live, pool.heap_hdr_cap,

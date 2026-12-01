@@ -40,6 +40,10 @@ struct usb_interface *uwifi_libusb_interface(struct uwifi_libusb *usb);
 void uwifi_libusb_close(struct uwifi_libusb *usb);
 
 extern const struct rtw_chip_info rtw8821c_hw_spec;
+/* Port diagnostics (rtw88 main.c/tx.c): the same two hooks the FreeBSD
+ * daemon exposes, read from this app's environment.  Off unless set. */
+extern bool rtw_debug_verbose;
+extern int rtw_tx_rate_log;
 
 static struct uwifi_hwsim *g_medium;
 static volatile sig_atomic_t g_stop;
@@ -259,6 +263,23 @@ run_hwsim(const char *fw_dir, const char *name)
 		return 1;
 	}
 	rtwdev = hw->priv;
+	/*
+	 * Port diagnostics, matching apps/uwifi-hald/daemon.c so that a board
+	 * run can observe the station/rate setup and the descriptor rate the
+	 * AP actually asks the chip for (UWIFI_HAL_VERBOSE /
+	 * UWIFI_HWSIM_TX_RATE_LOG=<frames>).  Both are off by default.
+	 */
+	{
+		const char *verbose = getenv("UWIFI_HAL_VERBOSE");
+		const char *rate_log = getenv("UWIFI_HWSIM_TX_RATE_LOG");
+
+		if (verbose != NULL)
+			rtw_debug_verbose = true;
+		if (rate_log != NULL)
+			rtw_tx_rate_log = atoi(rate_log);
+		fprintf(stderr, "hwsim: verbose=%d tx_rate_log=%d\n",
+		    rtw_debug_verbose ? 1 : 0, rtw_tx_rate_log);
+	}
 	for (i = 0; i < 100; i++) {
 		if (hw->wiphy != NULL &&
 		    (hw->wiphy->perm_addr[0] | hw->wiphy->perm_addr[1] |
