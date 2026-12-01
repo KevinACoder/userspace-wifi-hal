@@ -30,3 +30,25 @@ Two fixes that made it work:
 
 The medium is development-only (GPL-2.0) and is excluded from every product
 build.
+
+## Diagnostic counters (SIGUSR1)
+
+`kill -USR1 <pid>` makes the medium loop print one line to stderr:
+
+```
+uwifi-stats: tx=… mgmt=… data=… bcn=… ctrl=… noack=… pend_add=… pend_done=…
+  pend_swept=… pend_drop=… pend_cur=… pend_max=… lkpi_done=… lkpi_scan=…
+  inflight=… unacked=… purges=… rx_in=… rx_refused=… rx_drops=…
+  rx_frames=… rx_qlen=… pool_used=… pool_high=… heap=…/… fail_hdr=…
+  fail_small=… fail_large=… alloc_fail=… double_free=…
+```
+
+The split is the point: `tx_*` says what the kernel asked the radio to send,
+`pend_add`/`pend_done`/`pend_swept` say whether the driver's completion came
+back or the 300 ms sweep had to answer in its place, `purges`/`inflight` say
+whether the transport refused the frame, and the `pool_*` fields say whether
+the skb pool was the limit.  A ping that keeps working while `pend_swept`
+grows is "the frames went out but mac80211 was told they failed"; that is a
+different defect from a purged frame.  The line is read by
+`runs/20261202-wifi-apmode/apmode_run.py hal_stats()`; it is not a product
+interface.

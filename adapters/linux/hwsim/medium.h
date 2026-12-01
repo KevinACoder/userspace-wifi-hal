@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 struct ieee80211_hw;
 struct ieee80211_vif;
@@ -38,10 +39,17 @@ int uwifi_hwsim_attach(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
 int uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
     const uint8_t mac[6]);
 
-/* Runs the medium until *stop is set. */
-int uwifi_hwsim_run(struct uwifi_hwsim *m, volatile sig_atomic_t *stop);
+/* Runs the medium until *stop is set.  When *stats is set the loop emits one
+ * `uwifi-stats:` line and clears the flag. */
+int uwifi_hwsim_run(struct uwifi_hwsim *m, volatile sig_atomic_t *stop,
+    volatile sig_atomic_t *stats);
 
 void uwifi_hwsim_close(struct uwifi_hwsim *m);
+
+/* One line of medium/driver/linuxkpi counters, for the diagnostic harness
+ * (SIGUSR1).  Reads the medium's own pending table and the linuxkpi counters
+ * the driver keeps; the caller must have flushed the line after printing. */
+void uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out);
 
 /* From the 802.11 substitute's bridge ops. */
 void uwifi_hwsim_rx(struct uwifi_hwsim *m, struct ieee80211_rx_status *rs,

@@ -16,6 +16,7 @@
  * without a channel-following thread.
  */
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -29,6 +30,7 @@
 #include <net/mac80211.h>
 
 #include "linuxkpi_80211.h"
+#include "skbuff_pool.h"
 #include "mac80211_hwsim.h"
 #include "genl.h"
 #include "medium.h"
@@ -60,6 +62,20 @@ struct uwifi_hwsim {
 	pthread_mutex_t lock;
 	struct tx_pending pending[TX_PENDING_MAX];
 	size_t n_pending;
+
+	/* The diagnostic counters of the SIGUSR1 line.  They split the frame
+	 * path by the question each one answers: what the kernel asked the
+	 * radio to send (tx_*), what the medium promised to answer for
+	 * (pend_add), what the driver's completion actually returned
+	 * (pend_done), and what the sweep had to settle without one
+	 * (pend_swept).  A ping that keeps working while pend_swept grows is
+	 * "the frames went out but mac80211 was told they failed"; that is a
+	 * different bug from a frame the driver refused (purges, read from the
+	 * linuxkpi side) and the pair is what the two counters separate. */
+	uint64_t tx_total, tx_mgmt, tx_data, tx_beacon, tx_ctrl;
+	uint64_t tx_noack, tx_short;
+	uint64_t pend_added, pend_completed, pend_swept, pend_drop_full;
+	size_t pend_max;
 };
 
 static uint64_t
@@ -140,6 +156,42 @@ medium_tx_info(struct uwifi_hwsim *m, const struct tx_pending *p, bool acked)
 	free(msg);
 }
 
+/* Count a frame on its way to the driver, by what it is.  Beacons are the
+ * AP's own 10 Hz traffic and never carry a completion the medium waits for;
+ * mixing them into the unicast numbers would let a perfectly served beacon
+ * stream hide a missing data-frame completion. */
+static void
+medium_count_tx(struct uwifi_hwsim *m, const uint8_t *data, size_t len)
+{
+	uint16_t fc;
+	unsigned int type, subtype;
+
+	m->tx_total++;
+	if (len < 2) {
+		m->tx_short++;
+		return;
+	}
+	fc = (uint16_t)(data[0] | (uint16_t)data[1] << 8);
+	type = (fc >> 2) & 0x3u;
+	subtype = (fc >> 4) & 0xfu;
+	switch (type) {
+	case 0:			/* management; beacon is subtype 8 */
+		if (subtype == 8)
+			m->tx_beacon++;
+		else
+			m->tx_mgmt++;
+		break;
+	case 1:
+		m->tx_ctrl++;
+		break;
+	case 2:
+		m->tx_data++;
+		break;
+	default:
+		break;
+	}
+}
+
 /* A frame from the kernel radio: tune, hand it to the HAL driver, remember
  * the cookie so the driver's TX completion can answer hwsim. */
 static void
@@ -164,6 +216,7 @@ medium_frame_from_radio(struct uwifi_hwsim *m,
 		return;
 	data = f->data;
 	len = f->len;
+	medium_count_tx(m, data, len);
 
 	freq = uwifi_genl_u32(&attrs[HWSIM_ATTR_FREQ]);
 	if (hwsim_debug)
@@ -201,11 +254,22 @@ medium_frame_from_radio(struct uwifi_hwsim *m,
 		if (m->n_pending < TX_PENDING_MAX) {
 			p.skb = skb;
 			m->pending[m->n_pending++] = p;
+			m->pend_added++;
+			if (m->n_pending > m->pend_max)
+				m->pend_max = m->n_pending;
 		} else {
+			/* The table is a diagnostic window, not flow control:
+			 * a full table means the driver's completions stopped
+			 * coming back and the sweep is the only release path
+			 * left.  Report it now, so the frame does not wait
+			 * 300 ms to be named. */
 			p.noack = true;
+			m->pend_drop_full++;
 		}
 		pthread_mutex_unlock(&m->lock);
 	}
+	if (p.noack)
+		m->tx_noack++;
 
 	lkpi80211_drv_tx(m->hw, m->vif, NULL, skb);
 	if (hwsim_debug)
@@ -289,6 +353,7 @@ uwifi_hwsim_tx_complete(struct uwifi_hwsim *m, struct sk_buff *skb)
 		if (m->pending[i].skb == skb) {
 			p = m->pending[i];
 			m->pending[i] = m->pending[--m->n_pending];
+			m->pend_completed++;
 			found = true;
 			break;
 		}
@@ -318,6 +383,7 @@ medium_sweep(struct uwifi_hwsim *m, uint64_t now)
 			m->pending[keep++] = m->pending[i];
 	}
 	m->n_pending = keep;
+	m->pend_swept += n;
 	pthread_mutex_unlock(&m->lock);
 
 	for (i = 0; i < n; i++)
@@ -429,13 +495,95 @@ uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
 	return 0;
 }
 
+/*
+ * The diagnostic line the harness reads.  It prints the medium's own frame
+ * path, the driver's completion bookkeeping and the skb pool's supply state
+ * together because any one of them alone is ambiguous:
+ *
+ *   pend_add > pend_done + pend_cur  and  pend_swept > 0
+ *       -> the driver never returned a completion for a unicast frame; the
+ *          sweep answered hwsim with "not acknowledged" and mac80211 retried
+ *   purges > 0 / inflight pinned
+ *       -> the driver's transport refused or is holding the frames
+ *   pool fail_hdr/fail_small growing
+ *       -> the pool, not the air, is the limit
+ *
+ * The frame counters are read without the pending lock: a torn 64-bit read of
+ * a diagnostic number is not worth stalling transmit for.  The fields the
+ * medium writes under the lock are read under it.
+ */
+void
+uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
+{
+	struct lkpi_skb_pool_stats pool;
+	uint32_t scan = 0, done = 0;
+	uint32_t rx_in = 0, rx_refused = 0, rx_drops = 0, rx_frames = 0;
+	uint32_t rx_qlen = 0, inflight, unacked, purges;
+	uint64_t tx_total, tx_mgmt, tx_data, tx_beacon, tx_ctrl, tx_noack;
+	uint64_t tx_short, pend_added, pend_completed, pend_swept, pend_drop_full;
+	size_t pend_cur, pend_max;
+
+	if (m == NULL || out == NULL)
+		return;
+
+	pthread_mutex_lock(&m->lock);
+	tx_total = m->tx_total;
+	tx_mgmt = m->tx_mgmt;
+	tx_data = m->tx_data;
+	tx_beacon = m->tx_beacon;
+	tx_ctrl = m->tx_ctrl;
+	tx_short = m->tx_short;
+	tx_noack = m->tx_noack;
+	pend_added = m->pend_added;
+	pend_completed = m->pend_completed;
+	pend_swept = m->pend_swept;
+	pend_drop_full = m->pend_drop_full;
+	pend_cur = m->n_pending;
+	pend_max = m->pend_max;
+	pthread_mutex_unlock(&m->lock);
+
+	lkpi80211_completion_counters(&scan, &done);
+	lkpi80211_rx_boundary_counters(&rx_in, &rx_refused, &rx_drops,
+	    &rx_frames, &rx_qlen);
+	inflight = lkpi80211_tx_inflight();
+	unacked = lkpi80211_tx_failures();
+	purges = lkpi80211_tx_purges();
+	memset(&pool, 0, sizeof(pool));
+	lkpi_skb_pool_stats(&pool);
+
+	fprintf(out,
+	    "uwifi-stats: tx=%" PRIu64 " mgmt=%" PRIu64 " data=%" PRIu64
+	    " bcn=%" PRIu64 " ctrl=%" PRIu64 " short=%" PRIu64
+	    " noack=%" PRIu64 " pend_add=%" PRIu64 " pend_done=%" PRIu64
+	    " pend_swept=%" PRIu64 " pend_drop=%" PRIu64
+	    " pend_cur=%zu pend_max=%zu"
+	    " lkpi_done=%u lkpi_scan=%u inflight=%u unacked=%u purges=%u"
+	    " rx_in=%u rx_refused=%u rx_drops=%u rx_frames=%u rx_qlen=%u"
+	    " pool_used=%u pool_high=%u heap=%u/%u fail_hdr=%u fail_small=%u"
+	    " fail_large=%u alloc_fail=%u double_free=%u\n",
+	    tx_total, tx_mgmt, tx_data, tx_beacon, tx_ctrl, tx_short,
+	    tx_noack, pend_added, pend_completed, pend_swept, pend_drop_full,
+	    pend_cur, pend_max,
+	    done, scan, inflight, unacked, purges,
+	    rx_in, rx_refused, rx_drops, rx_frames, rx_qlen,
+	    pool.skb_used, pool.skb_high, pool.heap_hdr_live, pool.heap_hdr_cap,
+	    pool.fail_hdr, pool.fail_small, pool.fail_large,
+	    pool.alloc_fail, pool.double_free);
+	fflush(out);
+}
+
 int
-uwifi_hwsim_run(struct uwifi_hwsim *m, volatile sig_atomic_t *stop)
+uwifi_hwsim_run(struct uwifi_hwsim *m, volatile sig_atomic_t *stop,
+    volatile sig_atomic_t *stats)
 {
 	while (stop == NULL || !*stop) {
 		struct pollfd pfd;
 		int r;
 
+		if (stats != NULL && *stats) {
+			*stats = 0;
+			uwifi_hwsim_stats(m, stderr);
+		}
 		pfd.fd = uwifi_genl_fd(m->genl);
 		pfd.events = POLLIN;
 		pfd.revents = 0;

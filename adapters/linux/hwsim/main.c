@@ -43,12 +43,23 @@ extern const struct rtw_chip_info rtw8821c_hw_spec;
 
 static struct uwifi_hwsim *g_medium;
 static volatile sig_atomic_t g_stop;
+static volatile sig_atomic_t g_stats;
 
 static void
 on_signal(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+}
+
+/* SIGUSR1 asks the medium loop for one `uwifi-stats:` line.  The handler only
+ * raises a flag: the numbers are printed from the loop, never from a signal
+ * context. */
+static void
+on_stats_signal(int sig)
+{
+	(void)sig;
+	g_stats = 1;
 }
 
 static void
@@ -271,7 +282,7 @@ run_hwsim(const char *fw_dir, const char *name)
 	fprintf(stdout, "uwifi-hwsim: HAL ready, kernel wlanX is live; Ctrl-C to stop\n");
 	fflush(stdout);
 
-	rc = uwifi_hwsim_run(g_medium, &g_stop);
+	rc = uwifi_hwsim_run(g_medium, &g_stop, &g_stats);
 	fprintf(stderr, "uwifi-hwsim: stopped (rc=%d)\n", rc);
 	fflush(NULL);
 	_exit(0);
@@ -308,6 +319,7 @@ main(int argc, char **argv)
 	}
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
+	signal(SIGUSR1, on_stats_signal);
 	signal(SIGPIPE, SIG_IGN);
 	lkpi_log_sink_register(log_sink);
 	lkpi_core_init();
