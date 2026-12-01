@@ -26,7 +26,40 @@ MODULE_PARM_DESC(switch_usb_mode,
 struct rtw_usb_txcb {
 	struct rtw_dev *rtwdev;
 	struct sk_buff_head tx_ack_queue;
+	/*
+	 * The transfer buffer of an aggregated URB.  When agg_num > 1 the
+	 * frames in tx_ack_queue were copied into a synthetic skb that is also
+	 * queued there (it is what the URB actually carries); the completion
+	 * path must free it without reporting it as a frame, or every
+	 * aggregated URB produces one ghost transmit completion.
+	 */
+	struct sk_buff *agg_head;
 };
+
+/*
+ * Coalescing window in microseconds (UWIFI_USB_TX_BATCH).  The transport
+ * submits one URB at a time per endpoint, so a frame that is alone in the
+ * driver's queue pays a full URB round trip (~0.8 ms measured).  Waiting a
+ * moment for the next frames to arrive lets one URB carry up to
+ * usb_tx_agg_desc_num of them; 0 keeps the upstream one-frame behaviour.
+ */
+int rtw_usb_tx_batch_us;
+
+/*
+ * Maximum frames per transmit URB (UWIFI_USB_TX_AGG): 0 keeps the chip's
+ * upstream value (usb_tx_agg_desc_num, 3 for the 8821C), 1 forces one frame
+ * per URB.  The aggregated layout is the untested one on this port (the
+ * txpipe round could only show that its completion accounting was wrong), so
+ * a run that suspects it needs this knob to take it out of the air path.
+ */
+int rtw_usb_tx_agg_max;
+
+static unsigned int rtw_usb_tx_agg_limit(struct rtw_dev *rtwdev)
+{
+	if (rtw_usb_tx_agg_max > 0)
+		return (unsigned int)rtw_usb_tx_agg_max;
+	return (unsigned int)rtwdev->chip->usb_tx_agg_desc_num;
+}
 
 static void rtw_usb_fill_tx_checksum(struct rtw_usb *rtwusb,
 				     struct sk_buff *skb, int agg_num)
@@ -331,6 +364,13 @@ static void rtw_usb_write_port_tx_complete(struct urb *urb)
 		if (!skb)
 			break;
 
+		/* the aggregated transfer buffer is not a frame: free it and
+		 * leave the per-frame completions to the queued skbs above */
+		if (skb == txcb->agg_head) {
+			dev_kfree_skb_any(skb);
+			continue;
+		}
+
 		info = IEEE80211_SKB_CB(skb);
 		tx_data = rtw_usb_get_tx_data(skb);
 
@@ -398,6 +438,7 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 	struct rtw_usb_txcb *txcb;
 	struct sk_buff *skb_head;
 	struct sk_buff *skb_iter;
+	unsigned int max_agg = rtw_usb_tx_agg_limit(rtwdev);
 	int agg_num = 0;
 	unsigned int align_next = 0;
 	u8 qsel;
@@ -411,12 +452,16 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 		return false;
 
 	txcb->rtwdev = rtwdev;
+	txcb->agg_head = NULL;
 	skb_queue_head_init(&txcb->tx_ack_queue);
 
 	skb_iter = skb_dequeue(list);
 
-	if (skb_queue_empty(list)) {
+	/* one frame per URB: either the queue had a single frame, or the
+	 * aggregation is disabled for this run (UWIFI_USB_TX_AGG=1) */
+	if (skb_queue_empty(list) || max_agg <= 1u) {
 		skb_head = skb_iter;
+		agg_num = 1;
 		lkpi_txlat_mark_present(skb_head, LKPI_TXLAT_SUBMIT);
 		goto queue;
 	}
@@ -424,6 +469,7 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 	skb_head = dev_alloc_skb(RTW_USB_MAX_XMITBUF_SZ);
 	if (!skb_head) {
 		skb_head = skb_iter;
+		agg_num = 1;
 		goto queue;
 	}
 
@@ -453,15 +499,17 @@ static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list
 
 		if (skb_iter &&
 		    skb_iter->len + skb_head->len <= RTW_USB_MAX_XMITBUF_SZ &&
-		    agg_num < rtwdev->chip->usb_tx_agg_desc_num)
+		    (unsigned int)agg_num < max_agg)
 			__skb_unlink(skb_iter, list);
 		else
 			skb_iter = NULL;
 		spin_unlock_irqrestore(&list->lock, flags);
 	}
 
-	if (agg_num > 1)
+	if (agg_num > 1) {
 		rtw_usb_fill_tx_checksum(rtwusb, skb_head, agg_num);
+		txcb->agg_head = skb_head;
+	}
 
 queue:
 	skb_queue_tail(&txcb->tx_ack_queue, skb_head);
@@ -481,10 +529,36 @@ queue:
 	return true;
 }
 
+static unsigned int
+rtw_usb_tx_queued_frames(struct rtw_usb *rtwusb)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(rtwusb->tx_queue); i++)
+		n += (unsigned int)skb_queue_len(&rtwusb->tx_queue[i]);
+	return n;
+}
+
 static void rtw_usb_tx_handler(struct work_struct *work)
 {
 	struct rtw_usb *rtwusb = container_of(work, struct rtw_usb, tx_work);
+	unsigned int queued = rtw_usb_tx_queued_frames(rtwusb);
 	int i, limit;
+
+	/*
+	 * Coalescing (UWIFI_USB_TX_BATCH): a frame alone in the queue pays a
+	 * whole URB round trip, and the transport keeps one URB in flight per
+	 * endpoint, so the frame rate is bounded by the URB latency until a
+	 * transfer carries more than one frame.  Waiting a moment here lets the
+	 * next frames share the URB; frames that arrive during the wait are
+	 * found by the drain loops below, and the workqueue clears its queued
+	 * flag before this callback runs, so a concurrent kick is not lost.
+	 * 0 (the default) keeps the upstream immediate behaviour.
+	 */
+	if (rtw_usb_tx_batch_us > 0 && queued > 0 &&
+	    queued < rtw_usb_tx_agg_limit(rtwusb->rtwdev))
+		usleep_range((unsigned int)rtw_usb_tx_batch_us,
+		    (unsigned int)rtw_usb_tx_batch_us + 100u);
 
 	for (i = ARRAY_SIZE(rtwusb->tx_queue) - 1; i >= 0; i--) {
 		for (limit = 0; limit < 200; limit++) {

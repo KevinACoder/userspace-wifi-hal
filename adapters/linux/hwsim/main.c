@@ -45,6 +45,8 @@ extern const struct rtw_chip_info rtw8821c_hw_spec;
  * daemon exposes, read from this app's environment.  Off unless set. */
 extern bool rtw_debug_verbose;
 extern int rtw_tx_rate_log;
+extern int rtw_usb_tx_batch_us;
+extern int rtw_usb_tx_agg_max;
 
 static struct uwifi_hwsim *g_medium;
 static volatile sig_atomic_t g_stop;
@@ -274,6 +276,8 @@ run_hwsim(const char *fw_dir, const char *name)
 		const char *verbose = getenv("UWIFI_HAL_VERBOSE");
 		const char *rate_log = getenv("UWIFI_HWSIM_TX_RATE_LOG");
 		const char *tx_lat = getenv("UWIFI_TX_LAT");
+		const char *tx_batch = getenv("UWIFI_USB_TX_BATCH");
+		const char *tx_agg = getenv("UWIFI_USB_TX_AGG");
 
 		if (verbose != NULL)
 			rtw_debug_verbose = true;
@@ -281,9 +285,14 @@ run_hwsim(const char *fw_dir, const char *name)
 			rtw_tx_rate_log = atoi(rate_log);
 		if (tx_lat != NULL && atoi(tx_lat) != 0)
 			lkpi_txlat_enable(1);
-		fprintf(stderr, "hwsim: verbose=%d tx_rate_log=%d tx_lat=%d\n",
-		    rtw_debug_verbose ? 1 : 0, rtw_tx_rate_log,
-		    lkpi_txlat_enabled() ? 1 : 0);
+		if (tx_batch != NULL)
+			rtw_usb_tx_batch_us = atoi(tx_batch);
+		if (tx_agg != NULL)
+			rtw_usb_tx_agg_max = atoi(tx_agg);
+		fprintf(stderr, "hwsim: verbose=%d tx_rate_log=%d tx_lat=%d "
+		    "tx_batch_us=%d tx_agg_max=%d\n", rtw_debug_verbose ? 1 : 0,
+		    rtw_tx_rate_log, lkpi_txlat_enabled() ? 1 : 0,
+		    rtw_usb_tx_batch_us, rtw_usb_tx_agg_max);
 	}
 	for (i = 0; i < 100; i++) {
 		if (hw->wiphy != NULL &&

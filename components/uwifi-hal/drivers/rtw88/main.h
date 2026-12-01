@@ -60,6 +60,14 @@ struct rtw_debugfs;
  */
 extern bool rtw_debug_verbose;
 extern int rtw_tx_rate_log;
+/* Port transport tuning (UWIFI_USB_TX_BATCH, microseconds): coalescing window
+ * before a transmit URB is built so one transfer can carry several frames.
+ * 0 (default) keeps the upstream immediate one-frame behaviour. */
+extern int rtw_usb_tx_batch_us;
+/* Maximum frames per transmit URB (UWIFI_USB_TX_AGG): 0 keeps the chip's
+ * upstream value, 1 forces one frame per URB (the aggregation layout is not
+ * validated on this port). */
+extern int rtw_usb_tx_agg_max;
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate);
 
 /* Firmware-reported transmit state, for the board A/B: the RA-chosen rate

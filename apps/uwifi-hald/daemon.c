@@ -164,11 +164,27 @@ uwifi_daemon_run(const char *fw_dir)
 	 */
 	{
 		const char *lat = getenv("UWIFI_TX_LAT");
+		const char *batch = getenv("UWIFI_USB_TX_BATCH");
+		const char *agg = getenv("UWIFI_USB_TX_AGG");
 
 		if (lat != NULL && lat[0] == '1') {
 			lkpi_txlat_enable(1);
 			lkpi_txlat_reset();
 			fprintf(stderr, "debug: tx_lat=1\n");
+		}
+		/* Coalescing window for the transmit URB (microseconds): lets one
+		 * transfer carry several frames instead of one.  Off by default. */
+		if (batch != NULL) {
+			rtw_usb_tx_batch_us = atoi(batch);
+			fprintf(stderr, "debug: tx_batch_us=%d\n",
+			    rtw_usb_tx_batch_us);
+		}
+		/* Frames per transmit URB: 1 takes the unvalidated aggregated
+		 * layout out of the air path. */
+		if (agg != NULL) {
+			rtw_usb_tx_agg_max = atoi(agg);
+			fprintf(stderr, "debug: tx_agg_max=%d\n",
+			    rtw_usb_tx_agg_max);
 		}
 	}
 	fprintf(stderr, "uwifi-hald: radio ready, entering the bridge loop\n");
