@@ -39,20 +39,30 @@ struct rtw_usb_txcb {
 /*
  * Coalescing window in microseconds (UWIFI_USB_TX_BATCH).  The transport
  * submits one URB at a time per endpoint, so a frame that is alone in the
- * driver's queue pays a full URB round trip (~0.8 ms measured).  Waiting a
- * moment for the next frames to arrive lets one URB carry up to
- * usb_tx_agg_desc_num of them; 0 keeps the upstream one-frame behaviour.
+ * driver's queue pays a full URB round trip (~0.5-0.8 ms measured).  Waiting
+ * a moment for the next frames to arrive lets one URB carry several of them
+ * (up to the aggregation limit).  It only pays off with the aggregated
+ * layout, which is disabled by default (see rtw_usb_tx_agg_max); 0, the
+ * default, keeps the immediate one-frame behaviour.
  */
 int rtw_usb_tx_batch_us;
 
 /*
  * Maximum frames per transmit URB (UWIFI_USB_TX_AGG): 0 keeps the chip's
  * upstream value (usb_tx_agg_desc_num, 3 for the 8821C), 1 forces one frame
- * per URB.  The aggregated layout is the untested one on this port (the
- * txpipe round could only show that its completion accounting was wrong), so
- * a run that suspects it needs this knob to take it out of the air path.
+ * per URB.
+ *
+ * The default is 1.  The aggregated layout is not validated on this port and
+ * a controlled A/B on the board (2026-12-01, AP role, 2.4 GHz, same boot
+ * shape) measured what it costs: with the chip's 3-frame limit, 7.137% of the
+ * TCP segments were retransmitted and the board->client direction carried
+ * 4.037 Mbit/s; with one frame per URB, 0.000% and 20.761 Mbit/s, and the
+ * client's netdev counted 36179 received frames with 0 rx drops/errors
+ * against 36180 handed to the driver.  The loss follows the multi-frame URB,
+ * so until its descriptor/DMA layout is proven, the port does not use it.
+ * UWIFI_USB_TX_AGG re-enables it for that work.
  */
-int rtw_usb_tx_agg_max;
+int rtw_usb_tx_agg_max = 1;
 
 static unsigned int rtw_usb_tx_agg_limit(struct rtw_dev *rtwdev)
 {

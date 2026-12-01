@@ -64,9 +64,10 @@ extern int rtw_tx_rate_log;
  * before a transmit URB is built so one transfer can carry several frames.
  * 0 (default) keeps the upstream immediate one-frame behaviour. */
 extern int rtw_usb_tx_batch_us;
-/* Maximum frames per transmit URB (UWIFI_USB_TX_AGG): 0 keeps the chip's
- * upstream value, 1 forces one frame per URB (the aggregation layout is not
- * validated on this port). */
+/* Maximum frames per transmit URB (UWIFI_USB_TX_AGG).  Default 1: one frame
+ * per URB, because the aggregated layout loses frames on the board (measured
+ * A/B in usb.c); 0 restores the chip's upstream value, and the environment
+ * variable overrides both for validation work. */
 extern int rtw_usb_tx_agg_max;
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate);
 
