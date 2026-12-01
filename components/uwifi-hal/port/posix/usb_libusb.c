@@ -951,14 +951,17 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	}
 
 	lkpi_usb_be_register(&uwifi_libusb_ops, usb);
-#ifdef __FreeBSD__
-	/* FreeBSD base libusb's synchronous helpers run their own internal
-	 * event pump, which does not coexist with this backend's event thread.
+	/*
 	 * The asynchronously completed lane plus the engine's callback drain is
-	 * the working shape there.  Upstream libusb has no such conflict, so
-	 * other targets keep the engine's blocking lane and the sync helpers. */
+	 * the working shape for this backend on every platform.  The engine's
+	 * blocking lane never runs the driver's URB callbacks: no TX status
+	 * arrives (the tunnel's completion reaper then has to cover every
+	 * frame) and the RX URBs time out.  FreeBSD base libusb additionally
+	 * cannot share its synchronous-helper event pump with this backend's
+	 * event thread, so the async lane is mandatory there; on upstream
+	 * libusb the async lane is what the radio gate was proven with.
+	 */
 	lkpi_usb_force_sync_set(false);
-#endif
 	usb->stop = 0;
 	usb->debug = getenv("UWIFI_LIBUSB_DEBUG") != NULL;
 	if (pthread_create(&usb->event_thread, NULL,
