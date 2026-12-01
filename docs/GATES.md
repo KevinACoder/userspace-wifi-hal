@@ -72,6 +72,23 @@ Platform: RK3568 board running FreeBSD.
 - Two cold boots both pass (2/2); same evidence package as the bridge gate plus
   `wpa_supplicant` and DHCP output.
 
+## FreeBSD 5 GHz radio gate
+
+Platform: RK3568 board running FreeBSD, RTL8821CU adapter, access point on a
+5 GHz channel.
+
+- `ifconfig wlan0 list chan` lists the 5 GHz channels (11a / 11na, 20 MHz); the
+  channels are the non-DFS set, because the bridge does not implement radar
+  detection.
+- WPA2 association through net80211 completes with the interface on the access
+  point's 5 GHz channel: `ifconfig wlan0` shows that channel and its 5 GHz
+  frequency, not only the association state.
+- DHCP assigns the interface an address.
+- `ping` to the AP's gateway returns 20/20.
+- Two cold boots both pass (2/2); same evidence package as the FreeBSD radio
+  gate, plus the access point's own `iw dev` view of the channel.
+- Throughput on this band is reported, not gated.
+
 ## Product reachability gate
 
 Platform: RK3568 board running the FreeBSD product image over the HAL radio.

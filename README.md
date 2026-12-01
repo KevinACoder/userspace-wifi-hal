@@ -32,16 +32,27 @@ RK3568.  The Linux `mac80211_hwsim` adapter remains the hardware-independent
 development path.  See `docs/GATES.md` for the acceptance gates and
 `kernel/freebsd/if_uwifi/README.md` for build/load instructions.
 
+The radio is dual-band and the FreeBSD path uses both bands.  The bridge
+advertises the 2.4 GHz channels and the non-DFS 5 GHz channels (11a / 11na,
+20 MHz); the frame tunnel derives a band and channel number from the
+frequency the interface selects, and the station's legacy rate bitmap is
+filled for both band index spaces (the 5 GHz band's bitrates start at
+6 Mbit/s).  Measured on the board: WPA2 association, DHCP and ping on a
+5 GHz channel, and board-to-AP TCP in the same range as the 2.4 GHz band
+(18.5-18.9 Mbit/s, see below).  40 MHz, 11ac/VHT, A-MPDU aggregation and the
+DFS channels are not advertised yet.
+
 ## Throughput
 
 Report-only measurements on the development bench: one RTL8821CU adapter,
-one 1T1R stream at 20 MHz in the 2.4 GHz band, WPA2, a second host serving as
-the access point.  No throughput gate is defined in `docs/GATES.md`; the
-numbers are quoted with their conditions so they can be compared.
+one 1T1R stream at 20 MHz, WPA2, one 2.4 GHz access point and one 5 GHz access
+point.  No throughput gate is defined in `docs/GATES.md`; the numbers are
+quoted with their conditions so they can be compared.
 
 | Path | Direction | Load | Median |
 |---|---|---|---|
-| FreeBSD kernel bridge (`net80211` + `if_uwifi` + HAL) | board to AP | `iperf3` TCP, 30 s, one stream | **16.7 / 17.2 Mbit/s** (two cold boots, three runs each) |
+| FreeBSD kernel bridge (`net80211` + `if_uwifi` + HAL), 2.4 GHz | board to AP | `iperf3` TCP, 30 s, one stream | **16.7 / 17.2 Mbit/s** (two cold boots, three runs each) |
+| FreeBSD kernel bridge (`net80211` + `if_uwifi` + HAL), 5 GHz | board to AP | `iperf3` TCP, 30 s, one stream | **18.5 / 18.9 Mbit/s** (two cold boots, two runs each, channel 36) |
 | FreeBSD user-space HAL (frame harness, no kernel bridge) | AP to board | 20 MiB TCP fetch | 18.6 Mbit/s |
 | Linux user-space HAL (same HAL, hwsim adapter) | AP to board | 20 MiB TCP fetch | 16.8 Mbit/s |
 | Linux in-kernel `rtw88` (reference only, not built here) | AP to board | 20 MiB TCP fetch | 43.6 Mbit/s |
@@ -50,6 +61,11 @@ How the rows were measured, same adapter and AP for all of them:
 
 - integrated path: `iperf3 -s` on the AP host, `iperf3 -c <ap-address> -t 30`
   on the board; three runs per cold boot, median of the three, two cold boots.
+- 5 GHz row: the same integrated path and load on channel 36, 20 MHz, HT20.
+  Two cold boots, but two 30 s runs per boot: the bench 5 GHz access point
+  used for this band stopped beaconing after about 70 s of sustained traffic,
+  so the third run of each boot was lost (a fixture limit, recorded with its
+  serial and kernel logs; the two completed runs per boot spread by 2%).
 - user-space rows: a 20 MiB file served over HTTP from the AP host and
   downloaded on the board (wall-clock timed on the board), three runs, median.
 
