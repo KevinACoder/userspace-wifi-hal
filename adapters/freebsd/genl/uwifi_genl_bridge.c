@@ -353,6 +353,34 @@ bridge_bss(struct uwifi_genl_event *ev)
 	lkpi80211_drv_bss_changed(g_bridge.hw, vif, changed);
 }
 
+/*
+ * The tunnel carries the interface's frequency and nothing else, so the band
+ * and the channel number are derived here.  Both bands the radio supports are
+ * mapped; a frequency outside them is not guessed at, because programming the
+ * wrong band would move the radio somewhere the kernel is not and lose the
+ * join - dropping the switch is the smaller failure.
+ */
+static int
+bridge_freq_band_chan(uint32_t freq, uint8_t *hw_value, uint8_t *band)
+{
+	if (freq == 2484) {
+		*hw_value = 14;
+		*band = NL80211_BAND_2GHZ;
+		return (0);
+	}
+	if (freq >= 2412 && freq <= 2472) {
+		*hw_value = (uint8_t)((freq - 2407) / 5);
+		*band = NL80211_BAND_2GHZ;
+		return (0);
+	}
+	if (freq >= 5180 && freq <= 5900) {
+		*hw_value = (uint8_t)((freq - 5000) / 5);
+		*band = NL80211_BAND_5GHZ;
+		return (0);
+	}
+	return (-1);
+}
+
 static int
 bridge_handle(struct uwifi_genl_event *ev)
 {
@@ -367,14 +395,17 @@ bridge_handle(struct uwifi_genl_event *ev)
 	case UWIFI_EVT_SCAN_CHAN:
 	case UWIFI_EVT_SET_CHANNEL: {
 		uint8_t ch = 0;
+		uint8_t band = NL80211_BAND_2GHZ;
 
 		stat_inc(&g_bridge.stats.set_channel);
 		if (g_bridge.debug)
 			fprintf(stderr, "bridge: CHAN freq=%u\n", ev->freq);
-		if (ev->freq >= 2412 && ev->freq <= 2472)
-			ch = (uint8_t)((ev->freq - 2407) / 5);
-		lkpi80211_drv_config_channel(g_bridge.hw, ev->freq, ch,
-		    NL80211_BAND_2GHZ, NL80211_CHAN_WIDTH_20, ev->freq);
+		if (bridge_freq_band_chan(ev->freq, &ch, &band) != 0) {
+			stat_inc(&g_bridge.stats.set_chan_bad);
+			break;
+		}
+		lkpi80211_drv_config_channel(g_bridge.hw, ev->freq, ch, band,
+		    NL80211_CHAN_WIDTH_20, ev->freq);
 		break;
 	}
 	case UWIFI_EVT_SCAN_END:
@@ -540,7 +571,8 @@ uwifi_genl_bridge_dump_stats(void)
 	    "other_mgmt=%llu tx_bad=%llu tx_alloc_fail=%llu "
 	    "drain_budget_hit=%llu tx_to_driver=%llu txdone=%llu "
 	    "txdone_miss=%llu rx_ev=%llu "
-	    "scan_start=%llu scan_end=%llu set_channel=%llu vif_add=%llu "
+	    "scan_start=%llu scan_end=%llu set_channel=%llu "
+	    "set_chan_bad=%llu vif_add=%llu "
 	    "start=%llu bss=%llu sta_add=%llu\n",
 	    (unsigned long long)cs.ev_recv,
 	    (unsigned long long)cs.parse_err,
@@ -555,7 +587,7 @@ uwifi_genl_bridge_dump_stats(void)
 	    SL(drain_budget_hit), SL(tx_to_driver), SL(txdone),
 	    SL(txdone_miss),
 	    SL(rx_ev), SL(scan_start), SL(scan_end), SL(set_channel),
-	    SL(vif_add), SL(start), SL(bss), SL(sta_add));
+	    SL(set_chan_bad), SL(vif_add), SL(start), SL(bss), SL(sta_add));
 #undef	SL
 }
 

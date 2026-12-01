@@ -1030,17 +1030,35 @@ uwifi_parent(struct ieee80211com *ic)
 	}
 }
 
+/*
+ * The radio is a dual-band part: the HAL carries the 2.4 GHz and the 5 GHz
+ * channel plans and the driver programs both, so advertise both bands to
+ * net80211 and let its scan/join walk them.
+ *
+ * The 5 GHz list is the non-DFS subset.  A DFS channel needs radar detection
+ * and CSA handling that this bridge does not have yet, so those channels are
+ * left out rather than advertised half-done.  The width stays 20 MHz: the
+ * interface's HT capabilities carry no 40 MHz bit.
+ */
 static void
 uwifi_getradiocaps(struct ieee80211com *ic, int maxchans, int *nchans,
     struct ieee80211_channel chans[])
 {
+	static const uint8_t chan_5ghz[] =
+	    { 36, 40, 44, 48, 149, 153, 157, 161, 165 };
 	uint8_t bands[IEEE80211_MODE_BYTES];
 
+	*nchans = 0;
 	memset(bands, 0, sizeof(bands));
 	setbit(bands, IEEE80211_MODE_11B);
 	setbit(bands, IEEE80211_MODE_11G);
 	setbit(bands, IEEE80211_MODE_11NG);
 	ieee80211_add_channels_default_2ghz(chans, maxchans, nchans, bands, 0);
+
+	setbit(bands, IEEE80211_MODE_11A);
+	setbit(bands, IEEE80211_MODE_11NA);
+	ieee80211_add_channel_list_5ghz(chans, maxchans, nchans, chan_5ghz,
+	    nitems(chan_5ghz), bands, 0);
 }
 
 static void
@@ -1360,10 +1378,17 @@ uwifi_attach(void)
 	ic->ic_txstream = 1;
 	ic->ic_rxstream = 1;
 	ic->ic_wme.wme_update = uwifi_wme_update;
-	ic->ic_getradiocaps = uwifi_getradiocaps;
 	uwifi_getradiocaps(ic, IEEE80211_CHAN_MAX, &ic->ic_nchans,
 	    ic->ic_channels);
 	ieee80211_ifattach(ic);
+	/*
+	 * ieee80211_ifattach installs net80211's own default channel-list
+	 * callback over whatever the driver set before it.  Keep ours so a
+	 * later re-query (the channel-list ioctl, a regdomain change) still
+	 * reports both bands; the array filled above is what ifattach itself
+	 * reads.  The ordering matches the other drivers (for example rtwn).
+	 */
+	ic->ic_getradiocaps = uwifi_getradiocaps;
 	TIMEOUT_TASK_INIT(ic->ic_tq, &sc->tx_reap_task, 0, uwifi_tx_reap, sc);
 	taskqueue_enqueue_timeout(ic->ic_tq, &sc->tx_reap_task, hz);
 	ic->ic_raw_xmit = uwifi_raw_xmit;

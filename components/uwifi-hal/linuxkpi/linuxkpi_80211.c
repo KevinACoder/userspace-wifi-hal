@@ -3095,7 +3095,16 @@ lkpi80211_drv_sta_caps(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
 	if (hw == NULL || sta == NULL || caps == NULL)
 		return (-EINVAL);
 	link = &sta->deflink;
+	/*
+	 * The seam's bitmap is in 2.4 GHz band order (bit 0 = 1 Mbit/s through
+	 * bit 11 = 54 Mbit/s), which is also the 2.4 GHz band's index space.
+	 * The 5 GHz band's bitrates start at 6 Mbit/s, so its index space is
+	 * the OFDM tail shifted down by four; rtw88 shifts it back up when it
+	 * builds the 5 GHz rate mask.  Filling only the 2.4 GHz slot leaves a
+	 * 5 GHz association with an empty legacy rate mask.
+	 */
 	link->supp_rates[NL80211_BAND_2GHZ] = caps->supp_rates;
+	link->supp_rates[NL80211_BAND_5GHZ] = caps->supp_rates >> 4;
 	link->ht_cap.ht_supported = (caps->ht_cap != 0 && caps->ht_mcs != 0);
 	link->ht_cap.cap = caps->ht_cap;
 	link->ht_cap.ampdu_factor = caps->ampdu_factor & 0x3;

@@ -29,6 +29,7 @@ struct uwifi_bridge_stats {
 	uint64_t	scan_start;
 	uint64_t	scan_end;
 	uint64_t	set_channel;
+	uint64_t	set_chan_bad;
 	uint64_t	vif_add;
 	uint64_t	start;
 	uint64_t	bss;
