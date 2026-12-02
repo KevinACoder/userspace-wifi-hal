@@ -39,6 +39,83 @@ int rtw_h2c_log;
 int rtw_debug_ra_legacy;
 int rtw_debug_no_sgi;
 
+/* Diagnostic boundaries for the AP HT single-frame question (all off by
+ * default).  Descriptor dump: first N data frames, at enqueue and submit.
+ * Overrides: see main.h; -1 keeps the driver's value. */
+int rtw_fix_rate_unicast_only;
+int rtw_tx_no_ampdu;
+int rtw_tx_desc_dump;
+int rtw_tx_desc_dump_all;
+u32 rtw_tx_desc_dumped;
+int rtw_tx_desc_ovr_mac_id = -1;
+int rtw_tx_desc_ovr_rate_id = -1;
+int rtw_tx_desc_ovr_qsel = -1;
+int rtw_tx_desc_ovr_bmc = -1;
+int rtw_tx_desc_ovr_use_rate = -1;
+int rtw_tx_desc_ovr_dis_fb = -1;
+
+static int
+rtw_tx_desc_ovr_value(const char *s, int lo, int hi)
+{
+	long v;
+
+	if (s == NULL || s[0] == '\0')
+		return (-1);
+	v = strtol(s, NULL, 0);
+	if (v < lo || v > hi)
+		return (-1);
+	return ((int)v);
+}
+
+void rtw_tx_desc_parse_override(const char *spec)
+{
+	char buf[256];
+	char *save = NULL;
+	char *tok;
+
+	if (spec == NULL || spec[0] == '\0')
+		return;
+	strncpy(buf, spec, sizeof(buf) - 1);
+	buf[sizeof(buf) - 1] = '\0';
+	for (tok = strtok_r(buf, ",", &save); tok != NULL;
+	     tok = strtok_r(NULL, ",", &save)) {
+		char *eq = strchr(tok, '=');
+		const char *val;
+		int v;
+
+		if (eq == NULL)
+			continue;
+		*eq = '\0';
+		val = eq + 1;
+		if (!strcmp(tok, "mac_id")) {
+			v = rtw_tx_desc_ovr_value(val, 0, 255);
+			if (v >= 0)
+				rtw_tx_desc_ovr_mac_id = v;
+		} else if (!strcmp(tok, "rate_id")) {
+			v = rtw_tx_desc_ovr_value(val, 0, 31);
+			if (v >= 0)
+				rtw_tx_desc_ovr_rate_id = v;
+		} else if (!strcmp(tok, "qsel")) {
+			v = rtw_tx_desc_ovr_value(val, 0, 31);
+			if (v >= 0)
+				rtw_tx_desc_ovr_qsel = v;
+		} else if (!strcmp(tok, "bmc")) {
+			v = rtw_tx_desc_ovr_value(val, 0, 1);
+			if (v >= 0)
+				rtw_tx_desc_ovr_bmc = v;
+		} else if (!strcmp(tok, "use_rate")) {
+			v = rtw_tx_desc_ovr_value(val, 0, 1);
+			if (v >= 0)
+				rtw_tx_desc_ovr_use_rate = v;
+		} else if (!strcmp(tok, "dis_rate_fallback") ||
+			   !strcmp(tok, "dis_fb")) {
+			v = rtw_tx_desc_ovr_value(val, 0, 1);
+			if (v >= 0)
+				rtw_tx_desc_ovr_dis_fb = v;
+		}
+	}
+}
+
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate)
 {
 	rtwdev->dm_info.fix_rate = rate;
@@ -61,6 +138,8 @@ void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
 		return;
 	rtw_info(rtwdev, "txrpt ok=%u fail=%u\n", rtw_debug_tx_ok,
 		 rtw_debug_tx_fail);
+	if (rtw_tx_desc_dump > 0)
+		rtw_info(rtwdev, "txdesc dumped=%u\n", rtw_tx_desc_dumped);
 	for (i = 0; i < RTW_DEBUG_RATE_SLOTS; i++) {
 		if (rtw_debug_rate_hist[i] != 0)
 			rtw_info(rtwdev, "ra_rate[%d]=%u\n", i,

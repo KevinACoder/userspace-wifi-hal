@@ -144,10 +144,15 @@ uwifi_daemon_run(const char *fw_dir)
 	{
 		const char *verbose = getenv("UWIFI_HAL_VERBOSE");
 		const char *fix = getenv("UWIFI_FIX_RATE");
+		const char *fixscope = getenv("UWIFI_FIX_RATE_SCOPE");
 		const char *rlog = getenv("UWIFI_TX_RATE_LOG");
 		const char *legacy = getenv("UWIFI_RA_LEGACY");
 		const char *nosgi = getenv("UWIFI_NO_SGI");
 		const char *h2clog = getenv("UWIFI_H2C_LOG");
+		const char *txdump = getenv("UWIFI_TX_DESC_DUMP");
+		const char *txdumpall = getenv("UWIFI_TX_DESC_DUMP_ALL");
+		const char *txovr = getenv("UWIFI_TX_DESC_OVERRIDE");
+		const char *noampdu = getenv("UWIFI_TX_NO_AMPDU");
 
 		rtw_debug_verbose = (verbose != NULL);
 		/* Diagnostic (off by default): print the descriptor rate/rate_id/
@@ -178,6 +183,30 @@ uwifi_daemon_run(const char *fw_dir)
 			    rate, rtw_debug_verbose);
 		} else if (rtw_debug_verbose) {
 			fprintf(stderr, "debug: verbose on\n");
+		}
+		if (fixscope != NULL) {
+			rtw_fix_rate_unicast_only =
+			    (strcmp(fixscope, "unicast") == 0);
+			fprintf(stderr, "debug: fix_rate_scope=%s\n",
+			    fixscope);
+		}
+		if (txdump != NULL) {
+			rtw_tx_desc_dump = atoi(txdump);
+			fprintf(stderr, "debug: tx_desc_dump=%d\n",
+			    rtw_tx_desc_dump);
+		}
+		if (txdumpall != NULL) {
+			rtw_tx_desc_dump_all = (txdumpall[0] == '1');
+			fprintf(stderr, "debug: tx_desc_dump_all=%d\n",
+			    rtw_tx_desc_dump_all);
+		}
+		if (txovr != NULL) {
+			rtw_tx_desc_parse_override(txovr);
+			fprintf(stderr, "debug: tx_desc_override=%s\n", txovr);
+		}
+		if (noampdu != NULL && noampdu[0] == '1') {
+			rtw_tx_no_ampdu = 1;
+			fprintf(stderr, "debug: tx_no_ampdu=1\n");
 		}
 	}
 	/*

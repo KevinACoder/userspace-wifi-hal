@@ -441,6 +441,44 @@ static int rtw_usb_write_port(struct rtw_dev *rtwdev, u8 qsel, struct sk_buff *s
 	return ret;
 }
 
+/*
+ * URB-boundary descriptor trace (UWIFI_TX_DESC_DUMP): the enqueue dump in
+ * rtw_usb_tx_write() happens before the frame enters the per-endpoint queue;
+ * this one is stamped only for the transfer that is actually submitted.  A
+ * frame that shows enqueue but not submit is stuck between the two, which is
+ * a different defect from a frame the chip silently drops after submission.
+ */
+static void
+rtw_usb_tx_dump_submit(struct rtw_dev *rtwdev, struct sk_buff *skb,
+		       u8 qsel, int agg_num, int ret)
+{
+	static u32 submit_n;
+	const __le32 *w;
+	const u8 *frame;
+	u32 desc_sz;
+	u16 fc = 0;
+
+	if (rtw_tx_desc_dump <= 0 || submit_n >= (u32)rtw_tx_desc_dump)
+		return;
+	submit_n++;
+	desc_sz = rtwdev->chip->tx_pkt_desc_sz;
+	w = (const __le32 *)skb->data;
+	if (skb->len >= desc_sz + 2) {
+		frame = skb->data + desc_sz;
+		fc = le16_to_cpu(*(const __le16 *)frame);
+	}
+	rtw_info(rtwdev,
+		 "txdesc-urb: skb=%p len=%u agg=%d qsel=%u ret=%d fc=0x%04x "
+		 "w0=%08x w1=%08x w2=%08x w3=%08x w4=%08x w5=%08x w6=%08x "
+		 "w7=%08x w8=%08x w9=%08x\n",
+		 (void *)skb, skb->len, agg_num, (unsigned)qsel, ret,
+		 (unsigned)fc,
+		 le32_to_cpu(w[0]), le32_to_cpu(w[1]), le32_to_cpu(w[2]),
+		 le32_to_cpu(w[3]), le32_to_cpu(w[4]), le32_to_cpu(w[5]),
+		 le32_to_cpu(w[6]), le32_to_cpu(w[7]), le32_to_cpu(w[8]),
+		 le32_to_cpu(w[9]));
+}
+
 static bool rtw_usb_tx_agg_skb(struct rtw_usb *rtwusb, struct sk_buff_head *list)
 {
 	struct rtw_dev *rtwdev = rtwusb->rtwdev;
@@ -528,6 +566,7 @@ queue:
 
 	ret = rtw_usb_write_port(rtwdev, qsel, skb_head,
 				 rtw_usb_write_port_tx_complete, txcb);
+	rtw_usb_tx_dump_submit(rtwdev, skb_head, qsel, agg_num, ret);
 	if (ret) {
 		ieee80211_purge_tx_queue(rtwdev->hw, &txcb->tx_ack_queue);
 		kfree(txcb);
@@ -691,6 +730,8 @@ static int rtw_usb_tx_write(struct rtw_dev *rtwdev,
 	rtw_tx_fill_txdesc_checksum(rtwdev, pkt_info, skb->data);
 	tx_data = rtw_usb_get_tx_data(skb);
 	tx_data->sn = pkt_info->sn;
+	if (rtw_tx_desc_dump > 0)
+		rtw_tx_desc_dump_frame(rtwdev, pkt_info, skb, "enqueue");
 
 	skb_queue_tail(&rtwusb->tx_queue[ep], skb);
 

@@ -94,6 +94,70 @@ void rtw_tx_fill_tx_desc(struct rtw_dev *rtwdev,
 }
 EXPORT_SYMBOL(rtw_tx_fill_tx_desc);
 
+/*
+ * Diagnostic descriptor dump (UWIFI_TX_DESC_DUMP=<n>): the first n data
+ * frames, as the 48 bytes the USB layer hands to the chip, plus the
+ * pkt_info fields that built them.  Called at the queue boundary and again
+ * at the URB boundary so a frame stuck between the two is visible.
+ */
+void rtw_tx_desc_dump_frame(struct rtw_dev *rtwdev,
+			    struct rtw_tx_pkt_info *pkt_info,
+			    struct sk_buff *skb, const char *stage)
+{
+	const __le32 *w;
+	const u8 *frame;
+	u16 fc;
+
+	if (rtw_tx_desc_dump <= 0 ||
+	    rtw_tx_desc_dumped >= (u32)rtw_tx_desc_dump)
+		return;
+	if (skb == NULL || pkt_info == NULL ||
+	    skb->len < (u32)pkt_info->offset + 24)
+		return;
+	frame = skb->data + pkt_info->offset;
+	fc = le16_to_cpu(*(const __le16 *)frame);
+	/* Data frames only unless the caller asked for the management ones. */
+	if (!rtw_tx_desc_dump_all && (fc & 0x000c) != 0x0008)
+		return;
+	w = (const __le32 *)skb->data;
+	rtw_tx_desc_dumped++;
+	/* Two lines: the shim's message buffer is shorter than the whole
+	 * descriptor plus pkt_info, and a truncated line is not evidence. */
+	rtw_info(rtwdev,
+		 "txdesc: stage=%s skb=%p len=%u fc=0x%04x "
+		 "addr1=%02x:%02x:%02x:%02x:%02x:%02x "
+		 "bmc=%u mac_id=%u rate=%u rate_id=%u qsel=%u bw=%u sgi=%u "
+		 "ldpc=%u stbc=%u agg_en=%u ampdu_factor=%u ampdu_density=%u "
+		 "use_rate=%u dis_fb=%u ls=%u seq=%u tx_pkt_size=%u "
+		 "offset=%u report=%u\n",
+		 stage, (void *)skb, skb->len, fc,
+		 frame[4], frame[5], frame[6], frame[7], frame[8], frame[9],
+		 (unsigned)pkt_info->bmc, (unsigned)pkt_info->mac_id,
+		 (unsigned)pkt_info->rate, (unsigned)pkt_info->rate_id,
+		 (unsigned)pkt_info->qsel, (unsigned)pkt_info->bw,
+		 (unsigned)pkt_info->short_gi, (unsigned)pkt_info->ldpc,
+		 (unsigned)pkt_info->stbc, (unsigned)pkt_info->ampdu_en,
+		 (unsigned)pkt_info->ampdu_factor,
+		 (unsigned)pkt_info->ampdu_density,
+		 (unsigned)pkt_info->use_rate,
+		 (unsigned)pkt_info->dis_rate_fallback,
+		 (unsigned)pkt_info->ls, (unsigned)pkt_info->seq,
+		 (unsigned)pkt_info->tx_pkt_size, (unsigned)pkt_info->offset,
+		 (unsigned)pkt_info->report);
+	rtw_info(rtwdev,
+		 "txdesc-words: skb=%p w0=%08x w1=%08x w2=%08x w3=%08x "
+		 "w4=%08x w5=%08x w6=%08x w7=%08x w8=%08x w9=%08x "
+		 "tail=%08x%08x\n",
+		 (void *)skb,
+		 le32_to_cpu(w[0]), le32_to_cpu(w[1]), le32_to_cpu(w[2]),
+		 le32_to_cpu(w[3]), le32_to_cpu(w[4]), le32_to_cpu(w[5]),
+		 le32_to_cpu(w[6]), le32_to_cpu(w[7]), le32_to_cpu(w[8]),
+		 le32_to_cpu(w[9]),
+		 le32_to_cpu(*(const __le32 *)(skb->data + 40)),
+		 le32_to_cpu(*(const __le32 *)(skb->data + 44)));
+}
+EXPORT_SYMBOL(rtw_tx_desc_dump_frame);
+
 static u8 get_tx_ampdu_factor(struct ieee80211_sta *sta)
 {
 	u8 exp = sta->deflink.ht_cap.ampdu_factor;
@@ -405,11 +469,24 @@ out:
 	pkt_info->bw = bw;
 	pkt_info->stbc = stbc;
 	pkt_info->ldpc = ldpc;
+	if (rtw_tx_no_ampdu) {
+		pkt_info->ampdu_en = false;
+		pkt_info->ampdu_factor = 0;
+		pkt_info->ampdu_density = 0;
+	}
 
 	if (rtw_debug_ra_legacy)
 		rate = DESC_RATE54M;
 	fix_rate = dm_info->fix_rate;
-	if (fix_rate < DESC_RATE_MAX) {
+	/*
+	 * UWIFI_FIX_RATE_SCOPE=unicast: leave group-addressed frames on the
+	 * firmware's basic-rate choice.  Forcing an MCS on the AP's broadcast
+	 * ARP is a probe of the radio, not of the unicast data path.
+	 */
+	if (fix_rate < DESC_RATE_MAX &&
+	    !(rtw_fix_rate_unicast_only &&
+	      (is_broadcast_ether_addr(hdr->addr1) ||
+	       is_multicast_ether_addr(hdr->addr1)))) {
 		pkt_info->rate = fix_rate;
 		pkt_info->dis_rate_fallback = true;
 		pkt_info->use_rate = true;
@@ -480,6 +557,27 @@ void rtw_tx_pkt_info_update(struct rtw_dev *rtwdev,
 		    pkt_info->rate, pkt_info->rate_id, pkt_info->mac_id,
 		    (unsigned)bmc, pkt_info->tx_pkt_size, (unsigned)fc,
 		    (unsigned)etype);
+	}
+
+	/*
+	 * Conditional field A/B (UWIFI_TX_DESC_OVERRIDE): after every driver
+	 * input is in place, stamp a diagnostic value over one field.  Data
+	 * frames only; -1 leaves the driver's value alone.
+	 */
+	if (ieee80211_is_data(fc)) {
+		if (rtw_tx_desc_ovr_mac_id >= 0)
+			pkt_info->mac_id = (u8)rtw_tx_desc_ovr_mac_id;
+		if (rtw_tx_desc_ovr_rate_id >= 0)
+			pkt_info->rate_id = (u8)rtw_tx_desc_ovr_rate_id;
+		if (rtw_tx_desc_ovr_qsel >= 0)
+			pkt_info->qsel = (u8)rtw_tx_desc_ovr_qsel;
+		if (rtw_tx_desc_ovr_bmc >= 0)
+			pkt_info->bmc = (rtw_tx_desc_ovr_bmc != 0);
+		if (rtw_tx_desc_ovr_use_rate >= 0)
+			pkt_info->use_rate = (rtw_tx_desc_ovr_use_rate != 0);
+		if (rtw_tx_desc_ovr_dis_fb >= 0)
+			pkt_info->dis_rate_fallback =
+				(rtw_tx_desc_ovr_dis_fb != 0);
 	}
 
 	/* maybe merge with tx status ? */

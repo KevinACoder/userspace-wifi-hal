@@ -87,6 +87,14 @@ struct uwifi_bridge {
 	int			stop;
 	int			debug;
 	/*
+	 * Diagnostic (UWIFI_BRIDGE_TXTRACE=<n>): print the first n transmit
+	 * events with the cookie, frame identity and station pointer.  Unlike
+	 * UWIFI_BRIDGE_DEBUG this is finite and only touches TX, so a short
+	 * ping can be correlated with the HAL descriptor dump without paying
+	 * the per-frame debug cost for the whole run.
+	 */
+	int			txtrace;
+	/*
 	 * Whether data frames ask the HAL for a per-frame TX status report.
 	 * Always requesting it (the default) is what the product path does;
 	 * UWIFI_TX_STATUS_DATA=0 turns it off for data frames only, for the
@@ -466,6 +474,16 @@ bridge_tx(struct uwifi_genl_event *ev)
 	 * queue and a VO queue must not arm aggregation.
 	 */
 	skb->priority = ev->tid;
+	if (g_bridge.txtrace > 0) {
+		g_bridge.txtrace--;
+		fprintf(stderr,
+		    "bridge-tx: skb=%p cookie=%llu len=%u fc=0x%02x%02x "
+		    "addr1=%02x:%02x:%02x:%02x:%02x:%02x tid=%u sta=%p\n",
+		    (void *)skb, (unsigned long long)ev->cookie,
+		    (unsigned)ev->frame_len, frame[1], frame[0],
+		    frame[4], frame[5], frame[6], frame[7], frame[8], frame[9],
+		    (unsigned)ev->tid, (void *)(st != NULL ? st->sta : NULL));
+	}
 	uwifi_bridge_cb(skb)->cookie = ev->cookie;
 	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
 	lkpi_txlat_mark(skb, LKPI_TXLAT_REQUEST);
@@ -1034,6 +1052,15 @@ uwifi_genl_bridge_register(void)
 		const char *dbg = getenv("UWIFI_BRIDGE_DEBUG");
 
 		g_bridge.debug = (dbg != NULL && dbg[0] != '0');
+	}
+	{
+		const char *tt = getenv("UWIFI_BRIDGE_TXTRACE");
+
+		if (tt != NULL)
+			g_bridge.txtrace = atoi(tt);
+		if (g_bridge.txtrace > 0)
+			fprintf(stderr, "bridge: txtrace=%d\n",
+			    g_bridge.txtrace);
 	}
 	/*
 	 * Data frames do not ask the firmware for a per-frame transmit status by

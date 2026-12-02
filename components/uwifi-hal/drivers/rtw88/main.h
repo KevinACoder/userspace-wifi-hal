@@ -50,6 +50,7 @@ extern const struct ieee80211_ops rtw_ops;
 #define RTW_MAX_CHANNEL_NUM_5G 49
 
 struct rtw_dev;
+struct rtw_tx_pkt_info;
 struct rtw_debugfs;
 
 /*
@@ -87,6 +88,43 @@ extern int rtw_usb_tx_batch_us;
  * variable overrides both for validation work. */
 extern int rtw_usb_tx_agg_max;
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate);
+/*
+ * Diagnostic (UWIFI_FIX_RATE_SCOPE=unicast): the fixed rate applies only to
+ * unicast data.  Group-addressed frames normally ride the basic rate set; a
+ * forced MCS on a broadcast ARP is a test artefact that can take the whole
+ * ARP exchange down before any unicast HT frame is ever tried.
+ */
+extern int rtw_fix_rate_unicast_only;
+/* Diagnostic (UWIFI_TX_NO_AMPDU=1): clear the descriptor AGG_EN bit and the
+ * ampdu factor/density, so the frame goes out as a single MPDU even while the
+ * platform still believes a BA session is running. */
+extern int rtw_tx_no_ampdu;
+/*
+ * Diagnostic (UWIFI_TX_DESC_DUMP=<n>): print the first n data-frame transmit
+ * descriptors (48 bytes for the 8821C) plus the pkt_info fields that built
+ * them.  All off by default; the count is per boot and survives the whole
+ * run so a short ping produces the complete boundary trace.
+ */
+extern int rtw_tx_desc_dump;
+extern int rtw_tx_desc_dump_all;
+extern u32 rtw_tx_desc_dumped;
+void rtw_tx_desc_parse_override(const char *spec);
+void rtw_tx_desc_dump_frame(struct rtw_dev *rtwdev,
+		      struct rtw_tx_pkt_info *pkt_info,
+		      struct sk_buff *skb, const char *stage);
+/*
+ * Descriptor overrides for the conditional field A/B (UWIFI_TX_DESC_OVERRIDE=
+ * mac_id=0,rate_id=6,...).  -1 means "leave the driver's value alone".  These
+ * are read at daemon start and applied to data frames only; they exist to
+ * separate a descriptor-input difference from a firmware/chip-state
+ * difference, never as a product path.
+ */
+extern int rtw_tx_desc_ovr_mac_id;
+extern int rtw_tx_desc_ovr_rate_id;
+extern int rtw_tx_desc_ovr_qsel;
+extern int rtw_tx_desc_ovr_bmc;
+extern int rtw_tx_desc_ovr_use_rate;
+extern int rtw_tx_desc_ovr_dis_fb;
 
 /* Firmware-reported transmit state, for the board A/B: the RA-chosen rate
  * histogram and the per-frame ack/fail counts from the TX reports. */
