@@ -90,6 +90,19 @@ sees plaintext MPDUs.  Rate control is net80211's AMRR; the bridge maps the
 selected rate to the HAL's TX descriptor.  There is no TAP device, no
 LinuxKPI, and no wireless stack in userspace.
 
+### Monitor (test capability)
+
+A monitor is not a driver interface.  The Linux path keeps the kernel
+mac80211 monitor interface and its radiotap header; the FreeBSD path creates a
+net80211 monitor vap on the same wlandev, with `if_uwifi` attaching the
+radiotap headers so `ieee80211_radiotap_rx()` does not assert.  Both paths
+reduce the role to the same HAL seam: pin the radio with
+`lkpi80211_drv_config_channel()` and call `lkpi80211_drv_set_monitor()`, which
+asks the driver for the accept-other-BSS receive filter.  The chip's receive
+filter, the radiotap copy and the delivery stay in the kernel stacks; no new
+vif type crosses the HAL API.  Monitor is a bench/test capability, never a
+product configuration.
+
 ## Build boundaries
 
 - `make bsd-only` builds and tests only the BSD-3 targets.  It must never

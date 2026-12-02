@@ -111,6 +111,45 @@ parameters, never from a product configuration.
   daemon log, the interface state, the client's link state, a beacon capture
   and the image/binary sha256.
 
+## Monitor gate
+
+Platform: RK3568 board, HAL radio receiving on a fixed channel.  This is a test
+capability of the HAL and the two stack adapters; it makes no product promise.
+
+Linux development path:
+
+- The HAL starts with the monitor receive filter and a fixed channel; the
+  kernel's monitor interface is created on the radio and is up.
+- The register census (when enabled) shows the receive control register's
+  accept-all bit set and the receive filter maps open after the monitor
+  transition.
+- A capture on the monitor interface contains the access point's beacons: the
+  expected SSID and BSSID, a 100 ms beacon interval (100 ± 10 ms), and the
+  channel in the radiotap header equal to the configured channel.
+- The capture also contains unicast frames addressed to a station other than
+  the radio itself (an association exchange or data traffic from a second
+  station on the same channel), which the default receive filter would drop.
+- No kernel panic, no double free in the HAL, no USB transfer timeout.
+- Two cold boots both pass (2/2); the evidence includes the HAL log, the
+  interface state, the capture, the census line and the binary sha256.
+
+FreeBSD product path:
+
+- The net80211 monitor interface is created on the bridge's wlandev, set to the
+  access point's channel and up; the daemon reports the monitor transition and
+  the configured channel.
+- The same receive-filter census and capture criteria as the Linux path.
+- The bridge's receive counters and the kernel's received-frame counters are
+  non-zero for the capture window.
+- No kernel panic, no daemon death, no USB transfer timeout.
+- Two cold boots both pass (2/2); the evidence includes the module and daemon
+  hashes, the interface state, the capture, the census line and the image
+  sha256.
+
+The station-mode radio gate still passes on the same software build, on both
+paths.  Control frames shorter than a three-address header and frames with a
+failed FCS are not part of this gate.
+
 ## Product reachability gate
 
 Platform: RK3568 board running the FreeBSD product image over the HAL radio.
