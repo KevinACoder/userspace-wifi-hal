@@ -215,6 +215,9 @@ uwifi_daemon_run(const char *fw_dir)
 		if (g_stats) {
 			g_stats = 0;
 			uwifi_genl_bridge_dump_stats();
+			/* the downward-entry-point table the contract gate
+			 * compares against docs/CONTRACT-MATRIX.md */
+			lkpi80211_ops_census_dump();
 			rtw_debug_dump_stats((struct rtw_dev *)hw->priv);
 			lkpi_txlat_print();
 		}

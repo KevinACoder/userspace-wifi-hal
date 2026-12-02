@@ -264,6 +264,17 @@ struct lkpi80211_hw_ctx {
 	void			(*tx_wake_cb)(void *arg);
 	void			*tx_wake_arg;
 	u32			tx_wakes;
+	/*
+	 * The beacon template (version 4).  The MLME owns beacon generation on
+	 * every platform this port runs on: net80211 builds and transmits the
+	 * beacon in the FreeBSD role, and the reserved-page path only needs the
+	 * same bytes to hand the firmware.  Storing the frame the platform
+	 * built keeps one source of truth instead of a second IE builder here.
+	 */
+	u8			*beacon_tpl;
+	size_t			beacon_tpl_len;
+	u16			beacon_tim_off;
+	unsigned int		beacon_sets;
 };
 
 #define LKPI80211_CTX(_hw)	((struct lkpi80211_hw_ctx *)(_hw))
@@ -1740,11 +1751,7 @@ ieee80211_beacon_get(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     unsigned int link_id)
 {
 
-	(void)hw;
-	(void)vif;
-	(void)link_id;
-	lkpi_printf(ULOG_ERROR_LEVEL, "lkpi80211: beacon_get (AP mode is not supported here)\n");
-	return NULL;
+	return ieee80211_beacon_get_tim(hw, vif, NULL, NULL, link_id);
 }
 
 bool
@@ -1876,9 +1883,74 @@ cfg80211_calculate_bitrate(struct rate_info *rate)
 /* downward helpers: the bridge drives the driver through these        */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* the op census: which driver entry points this run actually reached  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A "the mode is supported" claim is only worth something if the mode's
+ * driver contract was actually exercised.  Every downward entry point the
+ * platform drives counts one call here, and the daemon prints the table on
+ * SIGUSR1 next to the bridge counters.  The contract matrix names, per vif
+ * type, the entries a mode must reach; a gate compares the printed table
+ * against it, so a silently dead op shows up as a zero instead of as prose.
+ */
+enum lkpi_ops_id {
+	LKPI_OP_START, LKPI_OP_STOP, LKPI_OP_CONFIG_CHANNEL,
+	LKPI_OP_CHANCTX_USE, LKPI_OP_CHANCTX_RELEASE,
+	LKPI_OP_SCAN_START, LKPI_OP_SCAN_COMPLETE,
+	LKPI_OP_HAS_HW_SCAN, LKPI_OP_HW_SCAN, LKPI_OP_HW_SCAN_CANCEL,
+	LKPI_OP_FILTER, LKPI_OP_SET_MONITOR,
+	LKPI_OP_VIF_ADD, LKPI_OP_VIF_REMOVE,
+	LKPI_OP_START_AP, LKPI_OP_STOP_AP, LKPI_OP_CONF_TX,
+	LKPI_OP_BSS_CHANGED, LKPI_OP_KEY, LKPI_OP_TX,
+	LKPI_OP_AMPDU_ACTION, LKPI_OP_TXQ,
+	LKPI_OP_STA_ADD, LKPI_OP_STA_CAPS, LKPI_OP_STA_ASSOC,
+	LKPI_OP_STA_AUTHORIZED, LKPI_OP_STA_DEAUTHORIZED, LKPI_OP_STA_REMOVE,
+	LKPI_OP_STA_FREE,
+	LKPI_OP_MAX
+};
+
+static const char *const lkpi_ops_names[LKPI_OP_MAX] = {
+	"start", "stop", "config_channel",
+	"chanctx_use", "chanctx_release",
+	"scan_start", "scan_complete",
+	"has_hw_scan", "hw_scan", "hw_scan_cancel",
+	"filter", "set_monitor",
+	"vif_add", "vif_remove",
+	"start_ap", "stop_ap", "conf_tx",
+	"bss_changed", "key", "tx",
+	"ampdu_action", "txq",
+	"sta_add", "sta_caps", "sta_assoc",
+	"sta_authorized", "sta_deauthorized", "sta_remove",
+	"sta_free"
+};
+
+static unsigned long lkpi_ops_calls[LKPI_OP_MAX];
+
+#define LKPI_OP_TICK(id) \
+	__atomic_add_fetch(&lkpi_ops_calls[LKPI_OP_##id], 1, __ATOMIC_RELAXED)
+
+void
+lkpi80211_ops_census_dump(void)
+{
+	unsigned int i;
+
+	/*
+	 * One line per entry point, in the daemon's log: a gate compares this
+	 * table with the contract matrix's per-mode "must reach" list.  Printed
+	 * on SIGUSR1 (and at shutdown), never in the frame path.
+	 */
+	for (i = 0; i < LKPI_OP_MAX; i++)
+		lkpi_printf(ULOG_INFO_LEVEL, "ops-census: %s=%lu\n",
+		    lkpi_ops_names[i],
+		    __atomic_load_n(&lkpi_ops_calls[i], __ATOMIC_RELAXED));
+}
+
 int
 lkpi80211_drv_start(struct ieee80211_hw *hw)
 {
+	LKPI_OP_TICK(START);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL)
@@ -1892,6 +1964,7 @@ lkpi80211_drv_start(struct ieee80211_hw *hw)
 void
 lkpi80211_drv_stop(struct ieee80211_hw *hw, bool suspend)
 {
+	LKPI_OP_TICK(STOP);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL)
@@ -1905,6 +1978,7 @@ int
 lkpi80211_drv_config_channel(struct ieee80211_hw *hw, u32 freq, u8 hw_value,
     u8 band, u8 width, u32 center_freq1)
 {
+	LKPI_OP_TICK(CONFIG_CHANNEL);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL)
@@ -1955,6 +2029,7 @@ int
 lkpi80211_drv_chanctx_use(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     u32 freq, u8 hw_value, u8 band, u8 width)
 {
+	LKPI_OP_TICK(CHANCTX_USE);
 	struct lkpi80211_hw_ctx *ctx;
 	int ret;
 
@@ -2041,6 +2116,7 @@ lkpi80211_drv_chanctx_use(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 void
 lkpi80211_drv_chanctx_release(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
+	LKPI_OP_TICK(CHANCTX_RELEASE);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL)
@@ -2062,6 +2138,7 @@ lkpi80211_drv_chanctx_release(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 int
 lkpi80211_drv_scan_start(struct ieee80211_hw *hw)
 {
+	LKPI_OP_TICK(SCAN_START);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL)
@@ -2080,6 +2157,7 @@ lkpi80211_drv_scan_start(struct ieee80211_hw *hw)
 void
 lkpi80211_drv_scan_complete(struct ieee80211_hw *hw)
 {
+	LKPI_OP_TICK(SCAN_COMPLETE);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL)
@@ -2122,6 +2200,7 @@ lkpi80211_drv_scan_complete(struct ieee80211_hw *hw)
 int
 lkpi80211_drv_has_hw_scan(struct ieee80211_hw *hw)
 {
+	LKPI_OP_TICK(HAS_HW_SCAN);
 
 	if (hw == NULL)
 		return 0;
@@ -2132,6 +2211,7 @@ int
 lkpi80211_drv_hw_scan(struct ieee80211_hw *hw, const u32 *freqs,
     unsigned int n_freqs)
 {
+	LKPI_OP_TICK(HW_SCAN);
 	struct lkpi80211_hw_ctx *ctx;
 	struct ieee80211_scan_request *req;
 	unsigned int i, n = 0;
@@ -2184,6 +2264,7 @@ lkpi80211_drv_hw_scan(struct ieee80211_hw *hw, const u32 *freqs,
 void
 lkpi80211_drv_hw_scan_cancel(struct ieee80211_hw *hw)
 {
+	LKPI_OP_TICK(HW_SCAN_CANCEL);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL)
@@ -2390,6 +2471,7 @@ lkpi80211_tx_failures(void)
 int
 lkpi80211_drv_filter(struct ieee80211_hw *hw, u32 changed, u32 total)
 {
+	LKPI_OP_TICK(FILTER);
 	struct lkpi80211_hw_ctx *ctx;
 	unsigned int t = total;
 
@@ -2425,6 +2507,7 @@ lkpi80211_drv_filter(struct ieee80211_hw *hw, u32 changed, u32 total)
 int
 lkpi80211_drv_set_monitor(struct ieee80211_hw *hw, bool on)
 {
+	LKPI_OP_TICK(SET_MONITOR);
 	struct lkpi80211_hw_ctx *ctx;
 	u32 flags = FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC;
 	int ret;
@@ -2453,6 +2536,7 @@ lkpi80211_drv_set_monitor(struct ieee80211_hw *hw, bool on)
 struct ieee80211_vif *
 lkpi80211_drv_vif_add(struct ieee80211_hw *hw, u8 type, const u8 addr[6])
 {
+	LKPI_OP_TICK(VIF_ADD);
 	struct lkpi80211_hw_ctx *ctx;
 	struct ieee80211_vif *vif;
 	unsigned int i;
@@ -2563,6 +2647,7 @@ lkpi80211_drv_vif_add(struct ieee80211_hw *hw, u8 type, const u8 addr[6])
 void
 lkpi80211_drv_vif_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
+	LKPI_OP_TICK(VIF_REMOVE);
 	struct lkpi80211_hw_ctx *ctx;
 	unsigned int i;
 
@@ -2610,6 +2695,7 @@ lkpi80211_drv_vif_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 int
 lkpi80211_drv_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
+	LKPI_OP_TICK(START_AP);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || vif == NULL)
@@ -2623,6 +2709,7 @@ lkpi80211_drv_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 void
 lkpi80211_drv_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
+	LKPI_OP_TICK(STOP_AP);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || vif == NULL)
@@ -2636,6 +2723,7 @@ int
 lkpi80211_drv_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     u16 ac, const struct ieee80211_tx_queue_params *params)
 {
+	LKPI_OP_TICK(CONF_TX);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || vif == NULL || params == NULL)
@@ -2650,6 +2738,7 @@ void
 lkpi80211_drv_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     u64 changed)
 {
+	LKPI_OP_TICK(BSS_CHANGED);
 	struct lkpi80211_hw_ctx *ctx;
 	u64 cfg = changed & (u64)LKPI80211_VIF_CFG_FLAGS;
 
@@ -2681,6 +2770,7 @@ lkpi80211_drv_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
     struct ieee80211_vif *vif, struct ieee80211_sta *sta,
     struct ieee80211_key_conf *key)
 {
+	LKPI_OP_TICK(KEY);
 	struct ieee80211_key_conf *fwd;
 	struct lkpi80211_key_entry *e;
 	int ret;
@@ -2764,6 +2854,7 @@ void
 lkpi80211_drv_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta, struct sk_buff *skb)
 {
+	LKPI_OP_TICK(TX);
 	struct ieee80211_tx_control control = { 0 };
 	struct lkpi80211_hw_ctx *ctx;
 
@@ -2785,6 +2876,7 @@ int
 lkpi80211_drv_ampdu_action(struct ieee80211_hw *hw,
     struct ieee80211_vif *vif, struct ieee80211_ampdu_params *params)
 {
+	LKPI_OP_TICK(AMPDU_ACTION);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || params == NULL)
@@ -2835,6 +2927,7 @@ void
 lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta, struct sk_buff *skb)
 {
+	LKPI_OP_TICK(TXQ);
 	struct lkpi80211_hw_ctx *ctx;
 	struct ieee80211_hdr *hdr;
 	struct ieee80211_txq *txq = NULL;
@@ -3042,6 +3135,77 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 }
 
 /*
+ * The platform's beacon template.  Called by the bridge when the MLME built
+ * or updated the frame it transmits (a net80211 AP); the driver's
+ * reserved-page / offload path reads it back through
+ * ieee80211_beacon_get_tim(), exactly as a mac80211 driver reads what
+ * mac80211 built.  A copy is kept: the caller's buffer is the tunnel's.
+ */
+void
+lkpi80211_beacon_set(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+    const void *frame, size_t len, u16 tim_offset)
+{
+	struct lkpi80211_hw_ctx *ctx;
+	u8 *copy;
+
+	if (hw == NULL || frame == NULL || len < 24 || len > 4096)
+		return;
+	ctx = LKPI80211_CTX(hw);
+	copy = kmalloc(len, GFP_KERNEL);
+	if (copy == NULL)
+		return;
+	memcpy(copy, frame, len);
+	kfree(ctx->beacon_tpl);
+	ctx->beacon_tpl = copy;
+	ctx->beacon_tpl_len = len;
+	ctx->beacon_tim_off = tim_offset;
+	ctx->beacon_sets++;
+	(void)vif;
+}
+
+/*
+ * The beacon family.  The template is whatever the platform's MLME built;
+ * before the first one arrives (an access point that has not reached RUN) the
+ * honest answer is NULL, said once so the log names the ordering instead of
+ * leaving a silent gap in the reserved page.
+ */
+struct sk_buff *
+ieee80211_beacon_get_tim(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+    u16 *tim_offset, u16 *tim_length, unsigned int link_id)
+{
+	struct lkpi80211_hw_ctx *ctx;
+	struct sk_buff *skb;
+
+	if (hw == NULL)
+		return NULL;
+	ctx = LKPI80211_CTX(hw);
+	if (ctx->beacon_tpl == NULL) {
+		static int said;
+
+		if (!said) {
+			said = 1;
+			lkpi_printf(ULOG_INFO_LEVEL,
+			    "lkpi80211: beacon requested before the platform supplied a template\n");
+		}
+		return NULL;
+	}
+	skb = alloc_skb((unsigned int)ctx->beacon_tpl_len +
+	    hw->extra_tx_headroom, GFP_KERNEL);
+	if (skb == NULL)
+		return NULL;
+	skb_reserve(skb, hw->extra_tx_headroom);
+	skb_put(skb, (unsigned int)ctx->beacon_tpl_len);
+	memcpy(skb->data, ctx->beacon_tpl, ctx->beacon_tpl_len);
+	if (tim_offset != NULL)
+		*tim_offset = ctx->beacon_tim_off;
+	if (tim_length != NULL)
+		*tim_length = 0;
+	(void)vif;
+	(void)link_id;
+	return skb;
+}
+
+/*
  * The driver's station-state hook, whichever shape it declares.  A driver with
  * .sta_state is given every transition; one without it is given .sta_add at
  * AUTH -> ASSOC and .sta_remove at ASSOC -> AUTH, and the NOTEXIST boundaries
@@ -3072,6 +3236,7 @@ struct ieee80211_sta *
 lkpi80211_drv_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     const u8 addr[6], u16 aid)
 {
+	LKPI_OP_TICK(STA_ADD);
 	struct lkpi80211_hw_ctx *ctx;
 	struct ieee80211_sta *sta;
 	unsigned int i;
@@ -3182,6 +3347,7 @@ int
 lkpi80211_drv_sta_caps(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
     const struct lkpi80211_sta_caps *caps)
 {
+	LKPI_OP_TICK(STA_CAPS);
 	struct ieee80211_link_sta *link;
 
 	if (hw == NULL || sta == NULL || caps == NULL)
@@ -3218,6 +3384,7 @@ int
 lkpi80211_drv_sta_assoc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta, u16 aid)
 {
+	LKPI_OP_TICK(STA_ASSOC);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || sta == NULL)
@@ -3249,6 +3416,7 @@ int
 lkpi80211_drv_sta_authorized(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta)
 {
+	LKPI_OP_TICK(STA_AUTHORIZED);
 	struct lkpi80211_hw_ctx *ctx;
 	int ret;
 
@@ -3275,6 +3443,7 @@ int
 lkpi80211_drv_sta_deauthorized(struct ieee80211_hw *hw,
     struct ieee80211_vif *vif, struct ieee80211_sta *sta)
 {
+	LKPI_OP_TICK(STA_DEAUTHORIZED);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || sta == NULL)
@@ -3306,6 +3475,7 @@ void
 lkpi80211_drv_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta)
 {
+	LKPI_OP_TICK(STA_REMOVE);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || sta == NULL)
@@ -3331,6 +3501,7 @@ void
 lkpi80211_drv_sta_free(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta)
 {
+	LKPI_OP_TICK(STA_FREE);
 	struct lkpi80211_hw_ctx *ctx;
 
 	if (hw == NULL || sta == NULL)

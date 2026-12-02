@@ -62,7 +62,7 @@ attr_find(void *data, int len, uint16_t type)
 static int
 genl_send(struct uwifi_genl *g, uint8_t cmd, const void *frame, size_t len,
     uint64_t cookie, int acked, int rc, const uint8_t *mac,
-    int8_t rssi, uint32_t freq)
+    int8_t rssi, uint32_t freq, uint8_t tid)
 {
 	uint8_t msg[4096];
 	struct nlmsghdr *nh = (struct nlmsghdr *)msg;
@@ -139,6 +139,13 @@ genl_send(struct uwifi_genl *g, uint8_t cmd, const void *frame, size_t len,
 		a->nla_type = UWIFI_ATTR_RC;
 		a->nla_len = NLA_HDRLEN + 1;
 		*(int8_t *)UWIFI_NLA_DATA(a) = (int8_t)rc;
+		off += NLA_ALIGN(a->nla_len);
+	}
+	if (cmd == UWIFI_CMD_BA_START) {
+		a = (struct nlattr *)(msg + off);
+		a->nla_type = UWIFI_ATTR_TID;
+		a->nla_len = NLA_HDRLEN + 1;
+		*(uint8_t *)UWIFI_NLA_DATA(a) = tid;
 		off += NLA_ALIGN(a->nla_len);
 	}
 	nh->nlmsg_len = (uint32_t)off;
@@ -335,13 +342,13 @@ uwifi_genl_fd(const struct uwifi_genl *g)
 int
 uwifi_genl_attach(struct uwifi_genl *g, const uint8_t mac[6])
 {
-	return (genl_send(g, UWIFI_CMD_ATTACH, NULL, 0, 0, 0, 0, mac, 0, 0));
+	return (genl_send(g, UWIFI_CMD_ATTACH, NULL, 0, 0, 0, 0, mac, 0, 0, 0));
 }
 
 int
 uwifi_genl_detach(struct uwifi_genl *g)
 {
-	return (genl_send(g, UWIFI_CMD_DETACH, NULL, 0, 0, 0, 0, NULL, 0, 0));
+	return (genl_send(g, UWIFI_CMD_DETACH, NULL, 0, 0, 0, 0, NULL, 0, 0, 0));
 }
 
 int
@@ -349,14 +356,28 @@ uwifi_genl_rx(struct uwifi_genl *g, const void *frame, size_t len,
     int8_t rssi, uint32_t freq)
 {
 	return (genl_send(g, UWIFI_CMD_RX, frame, len, 0, 0, 0, NULL,
-	    rssi, freq));
+	    rssi, freq, 0));
+}
+
+/*
+ * Ask net80211 to start a TX block-ack session for one peer/TID.  This is the
+ * driver-initiated start mac80211 offers its drivers: the port's own transmit
+ * queue asks for the session, and the kernel's ADDBA state machine (timers,
+ * retries, refusal handling) sends the request.  The outcome arrives as a BA
+ * event, not as this call's return value.
+ */
+int
+uwifi_genl_ba_start(struct uwifi_genl *g, const uint8_t mac[6], uint8_t tid)
+{
+	return (genl_send(g, UWIFI_CMD_BA_START, NULL, 0, 0, 0, 0, mac, 0, 0,
+	    tid));
 }
 
 int
 uwifi_genl_tx_done(struct uwifi_genl *g, uint64_t cookie, int acked, int rc)
 {
 	return (genl_send(g, UWIFI_CMD_TX_DONE, NULL, 0, cookie, acked, rc,
-	    NULL, 0, 0));
+	    NULL, 0, 0, 0));
 }
 
 /*
@@ -424,6 +445,47 @@ uwifi_genl_parse_event(struct nlmsghdr *nh, struct uwifi_genl_event *ev)
 	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_BSSID);
 	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 6)
 		memcpy(ev->bssid, UWIFI_NLA_DATA(a), 6);
+	/* version 4: the A-MPDU/AP-semantics attributes.  Each is optional so a
+	 * truncated event degrades to a zeroed field instead of a parse error;
+	 * the consumers (bridge TX, BA mirror, AP lifecycle) each have a safe
+	 * default for "the kernel did not say". */
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_TID);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 1)
+		ev->tid = *(uint8_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_BA_OP);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 1)
+		ev->ba_op = *(uint8_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_BA_STATUS);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
+		ev->ba_status = *(uint16_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_BA_BUFSIZ);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
+		ev->ba_bufsiz = *(uint16_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_INTVAL);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
+		ev->intval = *(uint16_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_TIM_OFFSET);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 2)
+		ev->tim_offset = *(uint16_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_DTIM);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 1)
+		ev->dtim = *(uint8_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_SSID);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) > 0) {
+		int sl = UWIFI_NLA_DATA_LEN(a);
+
+		if (sl > (int)sizeof(ev->ssid))
+			sl = (int)sizeof(ev->ssid);
+		memcpy(ev->ssid, UWIFI_NLA_DATA(a), (size_t)sl);
+		ev->ssid_len = (uint8_t)sl;
+	}
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_HT_FLAGS);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >= 4)
+		ev->ht_flags = *(uint32_t *)UWIFI_NLA_DATA(a);
+	a = attr_find((char *)gh + GENL_HDRLEN, len, UWIFI_ATTR_EDCA);
+	if (a != NULL && UWIFI_NLA_DATA_LEN(a) >=
+	    (int)(4 * sizeof(struct uwifi_edca)))
+		memcpy(ev->edca, UWIFI_NLA_DATA(a), 4 * sizeof(struct uwifi_edca));
 	return (1);
 }
 

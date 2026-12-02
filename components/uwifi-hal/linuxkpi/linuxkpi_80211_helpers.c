@@ -783,19 +783,9 @@ ieee80211_pspoll_get(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	return NULL;
 }
 
-struct sk_buff *
-ieee80211_beacon_get_tim(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-    u16 *tim_offset, u16 *tim_length, unsigned int link_id)
-{
-
-	(void)hw;
-	(void)vif;
-	(void)tim_offset;
-	(void)tim_length;
-	(void)link_id;
-	/* the same answer ieee80211_beacon_get gives: AP mode is a non-goal */
-	return NULL;
-}
+/* ieee80211_beacon_get_tim() lives in linuxkpi_80211.c: it returns the
+ * template the platform's MLME built (net80211 builds and transmits the
+ * beacon; the reserved-page path only downloads the same frame). */
 
 struct sk_buff *
 ieee80211_proberesp_get(struct ieee80211_hw *hw, struct ieee80211_vif *vif)

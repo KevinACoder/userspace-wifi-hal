@@ -234,6 +234,25 @@ void	lkpi80211_set_tx_wake_cb(struct ieee80211_hw *hw, void (*cb)(void *),
  * ieee80211_stop_tx_ba_cb_irqsafe().  With no registration the session entry
  * keeps answering -EOPNOTSUPP.
  */
+/*
+ * The beacon template the platform's MLME built (mac80211's
+ * ieee80211_beacon_get_tim is the read side).  The bridge calls this when the
+ * beacon is (re)built, with the frame's timestamp field zeroed and the TIM
+ * element's offset; the driver's reserved-page path gets a copy back, so one
+ * frame is the source of truth for both the air and the firmware.
+ */
+/*
+ * Print the downward-entry-point census (one "ops-census: <name>=<n>" line
+ * per driver op).  The contract matrix names, per vif type, the entries a
+ * mode must reach; a gate compares the two, so a dead op is a zero rather
+ * than a claim.
+ */
+void	lkpi80211_ops_census_dump(void);
+
+void	lkpi80211_beacon_set(struct ieee80211_hw *hw,
+	    struct ieee80211_vif *vif, const void *frame, size_t len,
+	    u16 tim_offset);
+
 void	lkpi80211_set_ba_cbs(int (*start)(struct ieee80211_sta *sta, u16 tid,
 	    u16 timeout), void (*stop)(const u8 *ra, u16 tid));
 

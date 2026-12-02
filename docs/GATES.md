@@ -173,3 +173,27 @@ Platform: RK3568 board running the FreeBSD product image over the HAL radio.
   pull it into a product image to make the gate possible.
 - Any access-point code path reachable from a product configuration: stop and
   move it behind a test-only switch.
+
+## Mode-parity and A-MPDU gates (added with tunnel version 4)
+
+Pre-registered before the run that introduced them; thresholds are not to be
+changed after a measurement.  Evidence format is the same as every other gate
+here (commands, raw log, image/binary sha256, boot id/environment).
+
+- `CONTRACT-1`: for each of the station, access-point and monitor roles, one
+  cold boot prints the whole `ops-census:` table and every entry
+  `docs/CONTRACT-MATRIX.md` marks as required for that role has a non-zero
+  count; no panic, no USB `-110`, daemon alive.  2/2 cold boots per role.
+- `AP-10` (A-MPDU contract): the air capture shows an ADDBA request issued by
+  the access point and the peer's success response, at least one BlockAck from
+  the peer (the access point sent an A-MPDU), `hw.uwifi.ampdu_tx_req` and
+  `ampdu_tx_resp_ok` each non-zero and consistent with the bridge counters,
+  and at least 90% of the access point's data frames carrying AGG_EN (the
+  HAL's `ampdu_en` counter).  2/2.
+- `AP-11` (beacon template): `ieee80211_beacon_get_tim` returns the same frame
+  net80211 built (content identical except the timestamp field), the driver's
+  reserved-page path completes without a NULL template, and beacons are on the
+  air at 100 ± 10 ms.  2/2.
+- `MON-5G`: the monitor gate's evidence, repeated on channel 36.  2/2.
+- Negative: an old-protocol daemon against the new module (and the reverse)
+  must fail to attach and print the protocol mismatch.

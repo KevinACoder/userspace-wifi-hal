@@ -102,29 +102,16 @@ struct uwifi_bridge {
 	 */
 	int			tx_status_mgmt;
 	/*
-	 * Dispatch the mac80211 start_ap/stop_ap ops for an AP vif.  Off by
-	 * default for the AP-throughput A/B (UWIFI_AP_START_OP=1 enables it):
-	 * the op is where rtw88 sets its AP transmit state and runs the RF
-	 * calibration the station role gets through mgd_prepare_tx.
+	 * The access point's state as the platform reports it: the vif's real
+	 * configuration arrives as an APCFG event (net80211 reaching RUN and
+	 * every later WME change), so start_ap/conf_tx/bss_info_changed are
+	 * dispatched from the authenticator's own values instead of from a
+	 * hard-coded replay.  ap_started latches start_ap; have_beacon latches
+	 * the first beacon template, so BSS_CHANGED_BEACON is only ever
+	 * dispatched with a template the shim can actually return.
 	 */
-	int			ap_start_op;
 	int			ap_started;
-	/*
-	 * Diagnostic (UWIFI_AP_BSS_CFG=1): replay the mac80211 access-point
-	 * configuration our tunnel never carried - the beacon/Dtim bss_conf
-	 * bits, BSS_CHANGED_BEACON(_ENABLED) and the per-AC EDCA parameters
-	 * from drv_conf_tx.  Off by default.
-	 */
-	int			ap_bss_cfg;
-	int			ap_bss_cfg_done;
-	/*
-	 * Diagnostic (UWIFI_AP_AMPDU=1): mark access-point data frames as
-	 * A-MPDU capable (IEEE80211_TX_CTL_AMPDU), which is what mac80211's
-	 * txq path does once the driver's block-ack session is operational.
-	 * Off by default; tests whether the firmware's access-point HT
-	 * transmit path needs the aggregation-capable descriptor form.
-	 */
-	int			ap_ampdu;
+	int			have_beacon;
 	/*
 	 * Monitor role (UWIFI_VIF_MONITOR from the kernel): a receive-filter
 	 * state on the station anchor vif, not a driver interface.  mon_freq is
@@ -457,8 +444,28 @@ bridge_tx(struct uwifi_genl_event *ev)
 	if (g_bridge.tx_status_data ||
 	    ((ev->flags & UWIFI_TX_F_MGMT) != 0 && g_bridge.tx_status_mgmt))
 		info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
-	if (g_bridge.ap_ampdu && st != NULL && (fc0 & 0x0c) == 0x08)
+	/*
+	 * The platform's per-frame aggregation truth.  net80211 sets
+	 * M_AMPDU_MPDU on a frame once the session is RUNNING
+	 * (ieee80211_output.c); the kernel turns that into UWIFI_TX_F_AMPDU and
+	 * this is where mac80211's IEEE80211_TX_CTL_AMPDU is set, which is the
+	 * only input rtw88's descriptor AGG_EN is built from
+	 * (rtw_tx_data_pkt_info_update).  Before version 4 the flag did not
+	 * cross the tunnel at all, so every AP data frame went out with AGG_EN
+	 * clear no matter what net80211 decided.
+	 */
+	if ((ev->flags & UWIFI_TX_F_AMPDU) != 0) {
 		info->flags |= IEEE80211_TX_CTL_AMPDU;
+		stat_inc(&g_bridge.stats.ampdu_tx);
+	}
+	/*
+	 * The QoS traffic id the kernel read off the 802.11 header.  The shim's
+	 * txq selection reads skb->priority (mac80211's own contract:
+	 * ieee80211_select_queue() writes it), and a freshly allocated skb
+	 * carries 0 - which is AC_VO, so every frame used to land on the voice
+	 * queue and a VO queue must not arm aggregation.
+	 */
+	skb->priority = ev->tid;
 	uwifi_bridge_cb(skb)->cookie = ev->cookie;
 	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
 	lkpi_txlat_mark(skb, LKPI_TXLAT_REQUEST);
@@ -480,8 +487,17 @@ bridge_tx(struct uwifi_genl_event *ev)
 		    ccmp_keyid, (unsigned long long)ccmp_pn);
 	}
 	stat_inc(&g_bridge.stats.tx_to_driver);
-	lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif,
-	    st != NULL ? st->sta : NULL, skb);
+	/*
+	 * Every frame - data and management - takes the interface's own
+	 * selection (net/mac80211/tx.c:ieee80211_get_txq()): it puts data
+	 * frames on the station's per-TID queue and wakes the driver's
+	 * wake_tx_queue, and it falls back to the driver's .tx for the
+	 * management frames that have no queue.  Calling the driver's .tx
+	 * directly - the pre-version-4 shape - kept the whole txq engine, the
+	 * per-TID AMPDU state and rtw88's rtw_txq_check_agg() dead on this
+	 * platform, while the same code ran on the Linux role.
+	 */
+	lkpi80211_tx(g_bridge.hw, g_bridge.vif, st != NULL ? st->sta : NULL, skb);
 }
 
 static void
@@ -595,6 +611,206 @@ bridge_monitor_off(void)
 	fprintf(stderr, "bridge: monitor off\n");
 }
 
+/*
+ * The driver-initiated session start.  Returns 0 (accepted): the negotiation
+ * itself runs in the kernel's net80211 and its outcome arrives as an event, so
+ * this call is a request, not the state transition.  A refusal here would set
+ * rtw88's permanent RTW_TXQ_BLOCK_BA bit, which is the wrong answer for a
+ * request that the platform may yet be able to serve.
+ */
+static int
+bridge_ba_start_cb(struct ieee80211_sta *sta, u16 tid, u16 timeout)
+{
+	(void)timeout;
+	if (g_bridge.genl == NULL || sta == NULL || tid >= 16)
+		return (-EINVAL);
+	return (uwifi_genl_ba_start(g_bridge.genl, sta->addr, (uint8_t)tid));
+}
+
+/*
+ * The driver's "the session is stopped" acknowledgement
+ * (ieee80211_stop_tx_ba_cb_irqsafe).  The platform already stopped the
+ * session - BA_STOP came from it - so there is nothing to send back.
+ */
+static void
+bridge_ba_stop_cb(const u8 *ra, u16 tid)
+{
+	(void)ra;
+	(void)tid;
+	stat_inc(&g_bridge.stats.ba_stop_cb);
+}
+
+/*
+ * A block-ack transition from the platform: the point at which mac80211 calls
+ * drv_ampdu_action().  The driver-side mirror is updated here (rtw88 sets or
+ * clears RTW_TXQ_AMPDU), which is what makes rtw_txq_check_agg() mark frames
+ * for aggregation - and what the data path lacked while it bypassed the txq.
+ */
+static void
+bridge_ba(struct uwifi_genl_event *ev)
+{
+	struct uwifi_bridge_sta *st;
+	struct ieee80211_ampdu_params params;
+
+	st = bridge_sta_find(ev->mac);
+	if (st == NULL || st->sta == NULL) {
+		stat_inc(&g_bridge.stats.ba_no_sta);
+		return;
+	}
+	memset(&params, 0, sizeof(params));
+	params.sta = st->sta;
+	params.tid = ev->tid;
+	params.buf_size = ev->ba_bufsiz;
+	switch (ev->ba_op) {
+	case UWIFI_BA_OP_START:
+		stat_inc(&g_bridge.stats.ba_start);
+		params.action = IEEE80211_AMPDU_TX_START;
+		break;
+	case UWIFI_BA_OP_OPERATIONAL:
+		stat_inc(&g_bridge.stats.ba_operational);
+		params.action = IEEE80211_AMPDU_TX_OPERATIONAL;
+		break;
+	case UWIFI_BA_OP_NAK:
+		/* rtw88 has no driver action for a refusal; net80211's own
+		 * backoff (txa_attempts/txa_nextrequest) owns the retry. */
+		stat_inc(&g_bridge.stats.ba_nak);
+		return;
+	case UWIFI_BA_OP_STOP:
+		stat_inc(&g_bridge.stats.ba_stop);
+		params.action = IEEE80211_AMPDU_TX_STOP_CONT;
+		break;
+	case UWIFI_BA_OP_RX_START:
+		stat_inc(&g_bridge.stats.ba_rx_start);
+		params.action = IEEE80211_AMPDU_RX_START;
+		break;
+	case UWIFI_BA_OP_RX_STOP:
+		stat_inc(&g_bridge.stats.ba_rx_stop);
+		params.action = IEEE80211_AMPDU_RX_STOP;
+		break;
+	default:
+		stat_inc(&g_bridge.stats.ba_unknown);
+		return;
+	}
+	(void)lkpi80211_drv_ampdu_action(g_bridge.hw, g_bridge.vif, &params);
+}
+
+/*
+ * The access point's real configuration (version 4).  Until this event
+ * existed, the bridge replayed hard-coded WMM/DTIM/interval values from a test
+ * knob; now start_ap/conf_tx/bss_info_changed are driven by what the
+ * authenticator configured, which is mac80211's AP-start sequence.
+ */
+static void
+bridge_apcfg(struct uwifi_genl_event *ev)
+{
+	struct ieee80211_vif *vif = g_bridge.vif;
+	struct ieee80211_bss_conf *conf;
+	uint64_t changed = 0;
+	unsigned int ac;
+	int rc;
+
+	stat_inc(&g_bridge.stats.apcfg);
+	if (vif == NULL)
+		return;
+	conf = &vif->bss_conf;
+	if (memcmp(conf->addr, ev->bssid, 6) != 0) {
+		memcpy(conf->addr, ev->bssid, 6);
+		conf->bssid = conf->addr;
+		changed |= BSS_CHANGED_BSSID;
+	}
+	/*
+	 * The SSID the AP advertises.  mac80211 keeps an AP's SSID in its link
+	 * configuration; this substitute carries it on the interface's own cfg
+	 * record (the same field the station role's connect path fills), and no
+	 * driver op rtw88 has reads it - the beacon the air carries is the
+	 * platform's, not built here.  Kept for contract completeness.
+	 */
+	if (ev->ssid_len != 0 && (vif->cfg.ssid_len != ev->ssid_len ||
+	    memcmp(vif->cfg.ssid, ev->ssid, ev->ssid_len) != 0)) {
+		memcpy(vif->cfg.ssid, ev->ssid, ev->ssid_len);
+		vif->cfg.ssid_len = ev->ssid_len;
+	}
+	if (ev->intval != 0 && conf->beacon_int != ev->intval) {
+		conf->beacon_int = ev->intval;
+		changed |= BSS_CHANGED_BEACON_INT;
+	}
+	if (ev->dtim != 0)
+		conf->dtim_period = ev->dtim;
+	conf->enable_beacon = true;
+	changed |= BSS_CHANGED_BEACON_ENABLED;
+	/*
+	 * BSS_CHANGED_BEACON makes the driver download its reserved page, and
+	 * that path asks the substitute for the beacon.  Dispatch it only once
+	 * a template exists: net80211 emits APCFG when the AP reaches RUN and
+	 * builds the first beacon right after, so the BEACON event carries this
+	 * change and the driver never asks for a template that is not there.
+	 */
+	if (g_bridge.have_beacon)
+		changed |= BSS_CHANGED_BEACON;
+	lkpi80211_drv_bss_changed(g_bridge.hw, vif, changed);
+	for (ac = 0; ac < 4; ac++) {
+		struct ieee80211_tx_queue_params params;
+
+		memset(&params, 0, sizeof(params));
+		params.txop = ev->edca[ac].txop;
+		params.cw_min = ev->edca[ac].cw_min;
+		params.cw_max = ev->edca[ac].cw_max;
+		params.aifs = ev->edca[ac].aifs;
+		(void)lkpi80211_drv_conf_tx(g_bridge.hw, vif, (u16)ac,
+		    &params);
+	}
+	if (g_bridge.vif_type == NL80211_IFTYPE_AP && !g_bridge.ap_started) {
+		rc = lkpi80211_drv_start_ap(g_bridge.hw, vif);
+		fprintf(stderr, "bridge: start_ap rc=%d ssid_len=%u intval=%u "
+		    "dtim=%u\n", rc, (unsigned)ev->ssid_len,
+		    (unsigned)ev->intval, (unsigned)ev->dtim);
+		if (rc == 0)
+			g_bridge.ap_started = 1;
+	}
+}
+
+static void
+bridge_ap_stop(void)
+{
+	struct ieee80211_vif *vif = g_bridge.vif;
+
+	stat_inc(&g_bridge.stats.ap_stop);
+	if (vif == NULL)
+		return;
+	if (g_bridge.ap_started) {
+		lkpi80211_drv_stop_ap(g_bridge.hw, vif);
+		g_bridge.ap_started = 0;
+	}
+	vif->bss_conf.enable_beacon = false;
+	lkpi80211_drv_bss_changed(g_bridge.hw, vif,
+	    BSS_CHANGED_BEACON_ENABLED);
+	g_bridge.have_beacon = 0;
+}
+
+/*
+ * The beacon template the platform built.  The substitute keeps it and hands
+ * it back through ieee80211_beacon_get_tim(), so the driver's reserved-page
+ * path downloads exactly the frame the air carries (net80211 owns the beacon;
+ * re-building the IEs here would be a second source of truth).
+ */
+static void
+bridge_beacon(struct uwifi_genl_event *ev)
+{
+	struct ieee80211_vif *vif = g_bridge.vif;
+	uint64_t changed;
+
+	stat_inc(&g_bridge.stats.beacon_tpl);
+	if (vif == NULL || ev->frame == NULL || ev->frame_len < 24)
+		return;
+	lkpi80211_beacon_set(g_bridge.hw, vif, ev->frame, ev->frame_len,
+	    ev->tim_offset);
+	changed = BSS_CHANGED_BEACON;
+	if (!g_bridge.have_beacon)
+		changed |= BSS_CHANGED_BEACON_ENABLED;
+	g_bridge.have_beacon = 1;
+	lkpi80211_drv_bss_changed(g_bridge.hw, vif, changed);
+}
+
 static int
 bridge_handle(struct uwifi_genl_event *ev)
 {
@@ -688,51 +904,6 @@ bridge_handle(struct uwifi_genl_event *ev)
 					bridge_monitor_apply();
 			}
 		}
-		if (g_bridge.ap_start_op && g_bridge.started &&
-		    g_bridge.vif_type == NL80211_IFTYPE_AP &&
-		    g_bridge.vif != NULL && !g_bridge.ap_started) {
-			int rc = lkpi80211_drv_start_ap(g_bridge.hw,
-			    g_bridge.vif);
-
-			fprintf(stderr, "bridge: start_ap rc=%d\n", rc);
-			if (rc == 0)
-				g_bridge.ap_started = 1;
-		}
-		if (g_bridge.ap_bss_cfg && g_bridge.started &&
-		    g_bridge.vif_type == NL80211_IFTYPE_AP &&
-		    g_bridge.vif != NULL && !g_bridge.ap_bss_cfg_done) {
-			static const struct {
-				u16 txop, cw_min, cw_max;
-				u8 aifs;
-			} wmm[4] = {
-				{ 0, 15, 1023, 3 },	/* AC_BE */
-				{ 0, 15, 1023, 7 },	/* AC_BK */
-				{ 94, 7, 15, 2 },	/* AC_VI */
-				{ 47, 3, 7, 2 },	/* AC_VO */
-			};
-			struct ieee80211_bss_conf *conf =
-			    &g_bridge.vif->bss_conf;
-			unsigned int ac;
-
-			conf->enable_beacon = true;
-			conf->dtim_period = 2;
-			conf->beacon_int = 100;
-			lkpi80211_drv_bss_changed(g_bridge.hw, g_bridge.vif,
-			    BSS_CHANGED_BEACON_ENABLED | BSS_CHANGED_BEACON);
-			for (ac = 0; ac < 4; ac++) {
-				struct ieee80211_tx_queue_params params;
-
-				memset(&params, 0, sizeof(params));
-				params.txop = wmm[ac].txop;
-				params.cw_min = wmm[ac].cw_min;
-				params.cw_max = wmm[ac].cw_max;
-				params.aifs = wmm[ac].aifs;
-				(void)lkpi80211_drv_conf_tx(g_bridge.hw,
-				    g_bridge.vif, (u16)ac, &params);
-			}
-			fprintf(stderr, "bridge: ap_bss_cfg done\n");
-			g_bridge.ap_bss_cfg_done = 1;
-		}
 		break;
 	case UWIFI_EVT_STOP:
 		if (g_bridge.started) {
@@ -745,10 +916,15 @@ bridge_handle(struct uwifi_genl_event *ev)
 				g_bridge.mon_enabled = 0;
 				stat_inc(&g_bridge.stats.mon_off);
 			}
-			if (g_bridge.ap_started && g_bridge.vif != NULL) {
-				lkpi80211_drv_stop_ap(g_bridge.hw, g_bridge.vif);
-				g_bridge.ap_started = 0;
-			}
+			/*
+			 * The platform stops the AP through its own state
+			 * machine (AP_STOP arrives from uwifi_newstate), so
+			 * the radio going down only clears the latch here; a
+			 * duplicate stop_ap would run the driver's teardown
+			 * twice.
+			 */
+			g_bridge.ap_started = 0;
+			g_bridge.have_beacon = 0;
 			lkpi80211_drv_stop(g_bridge.hw, false);
 			g_bridge.started = 0;
 		}
@@ -804,6 +980,18 @@ bridge_handle(struct uwifi_genl_event *ev)
 		}
 		break;
 	}
+	case UWIFI_EVT_BA:
+		bridge_ba(ev);
+		break;
+	case UWIFI_EVT_APCFG:
+		bridge_apcfg(ev);
+		break;
+	case UWIFI_EVT_AP_STOP:
+		bridge_ap_stop();
+		break;
+	case UWIFI_EVT_BEACON:
+		bridge_beacon(ev);
+		break;
 	case UWIFI_EVT_STA_REMOVE: {
 		struct uwifi_bridge_sta *st;
 
@@ -867,12 +1055,20 @@ uwifi_genl_bridge_register(void)
 			g_bridge.tx_status_data = 1;
 		if (m != NULL && m[0] == '0')
 			g_bridge.tx_status_mgmt = 0;
-		g_bridge.ap_start_op = getenv("UWIFI_AP_START_OP") != NULL;
-		g_bridge.ap_bss_cfg = getenv("UWIFI_AP_BSS_CFG") != NULL;
-		g_bridge.ap_ampdu = getenv("UWIFI_AP_AMPDU") != NULL;
 	}
-	fprintf(stderr, "bridge: tx_status_data=%d tx_status_mgmt=%d\n",
+	fprintf(stderr, "bridge: protocol=%d tx_status_data=%d "
+	    "tx_status_mgmt=%d txq=1 ampdu=1\n", UWIFI_GENL_VERSION,
 	    g_bridge.tx_status_data, g_bridge.tx_status_mgmt);
+	/*
+	 * The driver side of the block-ack contract: net80211 owns the ADDBA
+	 * state machine, and the driver asks for a session through
+	 * ieee80211_start_tx_ba_session().  The kernel's start path is gated on
+	 * per-AC traffic (BE: 64 pps) and an AP queue held down by the absence
+	 * of aggregation never crosses it, so the request has to come from the
+	 * driver - exactly mac80211's driver-initiated start.  The outcome
+	 * arrives as a BA event and is dispatched as ampdu_action().
+	 */
+	lkpi80211_set_ba_cbs(bridge_ba_start_cb, bridge_ba_stop_cb);
 	lkpi80211_bridge_register(&uwifi_bridge_ops, NULL);
 	return (0);
 }
@@ -949,6 +1145,10 @@ uwifi_genl_bridge_dump_stats(void)
 	    "set_chan_bad=%llu vif_add=%llu "
 	    "start=%llu bss=%llu sta_add=%llu sta_remove=%llu "
 	    "sta_table_full=%llu sta_remove_miss=%llu "
+	    "ampdu_tx=%llu ba_start=%llu ba_ok=%llu ba_nak=%llu "
+	    "ba_stop=%llu ba_rx_start=%llu ba_rx_stop=%llu ba_stop_cb=%llu "
+	    "ba_no_sta=%llu ba_unknown=%llu apcfg=%llu ap_stop=%llu "
+	    "beacon_tpl=%llu "
 	    "hal_rx=%u hal_mgmt=%u hal_auth=%u hal_assoc=%u\n",
 	    (unsigned long long)cs.ev_recv,
 	    (unsigned long long)cs.parse_err,
@@ -969,6 +1169,10 @@ uwifi_genl_bridge_dump_stats(void)
 	    SL(scan_start), SL(scan_end), SL(set_channel),
 	    SL(set_chan_bad), SL(vif_add), SL(start), SL(bss), SL(sta_add),
 	    SL(sta_remove), SL(sta_table_full), SL(sta_remove_miss),
+	    SL(ampdu_tx), SL(ba_start), SL(ba_operational), SL(ba_nak),
+	    SL(ba_stop), SL(ba_rx_start), SL(ba_rx_stop), SL(ba_stop_cb),
+	    SL(ba_no_sta), SL(ba_unknown), SL(apcfg), SL(ap_stop),
+	    SL(beacon_tpl),
 	    uwifi_hal_rx_total, uwifi_hal_rx_mgmt, uwifi_hal_rx_auth,
 	    uwifi_hal_rx_assoc);
 #undef	SL

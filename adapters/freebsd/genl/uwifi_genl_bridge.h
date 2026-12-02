@@ -48,6 +48,20 @@ struct uwifi_bridge_stats {
 	uint64_t	sta_remove;
 	uint64_t	sta_table_full;
 	uint64_t	sta_remove_miss;
+	/* version 4: the A-MPDU contract and the AP configuration events */
+	uint64_t	ampdu_tx;	/* TX frames marked as part of an A-MPDU */
+	uint64_t	ba_start;
+	uint64_t	ba_operational;
+	uint64_t	ba_nak;
+	uint64_t	ba_stop;
+	uint64_t	ba_rx_start;
+	uint64_t	ba_rx_stop;
+	uint64_t	ba_stop_cb;	/* driver-side stop acknowledgements */
+	uint64_t	ba_no_sta;	/* BA event for a station not in the table */
+	uint64_t	ba_unknown;
+	uint64_t	apcfg;
+	uint64_t	ap_stop;
+	uint64_t	beacon_tpl;
 };
 
 int uwifi_genl_bridge_register(void);

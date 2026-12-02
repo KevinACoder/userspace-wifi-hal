@@ -42,6 +42,7 @@
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_ioctl.h>
 #include <net80211/ieee80211_proto.h>
+#include <net80211/ieee80211_ht.h>
 #include <net80211/ieee80211_radiotap.h>
 
 #include <netlink/netlink.h>
@@ -132,6 +133,15 @@ struct uwifi_vap {
 	struct mbuf		*bcn_mbuf;	/* current template, may be NULL */
 	int			bcn_running;	/* timer armed (RUN state) */
 	int			bcn_dirty;	/* template must be rebuilt */
+	/*
+	 * The beacon template the driver reserved-page path consumes: the last
+	 * template handed to the daemon (FNV-1a of the frame with the TSF
+	 * zeroed) so an unchanged template is not re-sent every beacon period,
+	 * and the AP's RUN latch so AP_STOP is only emitted for a running AP.
+	 */
+	uint32_t		bcn_fp;
+	int			bcn_fp_valid;
+	int			ap_running;
 };
 
 /*
@@ -205,6 +215,46 @@ struct uwifi_softc {
 	u_int			bcn_fail;
 	u_int			sta_add_evt;
 	u_int			sta_remove_evt;
+	/*
+	 * A-MPDU driver-side contract (tunnel version 4).  net80211 owns the
+	 * ADDBA state machine; these hooks are the driver side of the contract
+	 * documented in sys/net80211/DATAPATH_TRANSMIT.md ("the driver must
+	 * implement A-MPDU packet queuing, submission and retransmission ...
+	 * methods that the driver can override to control the A-MPDU transmit
+	 * negotiation flow").  The counters come in pairs so a gate can prove
+	 * the contract was reached, not just compiled.
+	 */
+	int			(*default_ampdu_enable)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *);
+	int			(*default_addba_request)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *, int, int, int);
+	int			(*default_addba_response)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *, int, int, int);
+	void			(*default_addba_response_timeout)(
+				    struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *);
+	void			(*default_addba_stop)(struct ieee80211_node *,
+				    struct ieee80211_tx_ampdu *);
+	int			(*default_ampdu_rx_start)(struct ieee80211_node *,
+				    struct ieee80211_rx_ampdu *, int, int, int);
+	void			(*default_ampdu_rx_stop)(struct ieee80211_node *,
+				    struct ieee80211_rx_ampdu *);
+	u_int			ampdu_tx_req;
+	u_int			ampdu_tx_resp_ok;
+	u_int			ampdu_tx_nak;
+	u_int			ampdu_tx_timeout;
+	u_int			ampdu_tx_stop;
+	u_int			ampdu_rx_start;
+	u_int			ampdu_rx_stop;
+	u_int			ampdu_marked;	/* TX frames carrying M_AMPDU_MPDU */
+	u_int			ba_cmd;		/* BA_START commands received */
+	u_int			ba_cmd_hit;	/* ... that reached a node */
+	u_int			ba_cmd_busy;	/* ... for an already-requested TID */
+	u_int			beacon_tpl;	/* beacon template events emitted */
+	u_int			ap_run;		/* APCFG events emitted */
+	u_int			ap_stop;	/* AP_STOP events emitted */
+	STAILQ_HEAD(, uwifi_ba_req) baq;
+	struct task		ba_task;
 	/*
 	 * Receive-side observability: which MPDUs the daemon actually handed
 	 * to net80211, by class, plus how many were addressed to this AP as a
@@ -354,6 +404,50 @@ SYSCTL_UINT(_hw_uwifi, OID_AUTO, sta_add_evt, CTLFLAG_RD,
     &uwifi_sc.sta_add_evt, 0, "per-client STA_ADD events emitted");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, sta_remove_evt, CTLFLAG_RD,
     &uwifi_sc.sta_remove_evt, 0, "per-client STA_REMOVE events emitted");
+/*
+ * hw.uwifi.ampdu_min_pps: the A-MPDU start threshold, in packets per second
+ * per access category, that the driver-side contract uses before asking
+ * net80211 for a session.  net80211's own default (iv_ampdu_mintraffic) is
+ * 64 pps for BE; an AP whose queue cannot exceed that cannot start a session
+ * through the output path at all, which is exactly the state the AP-mode
+ * capture shows (49 fps, no ADDBA request from the AP).  Zero keeps
+ * net80211's default; a positive value lowers the bar to that value for
+ * every AC (diagnostic; not a product knob).
+ */
+static int uwifi_ampdu_min_pps;
+SYSCTL_INT(_hw_uwifi, OID_AUTO, ampdu_min_pps, CTLFLAG_RWTUN,
+    &uwifi_ampdu_min_pps, 0,
+    "driver-side A-MPDU start threshold in pps (0 = net80211 default)");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_tx_req, CTLFLAG_RD,
+    &uwifi_sc.ampdu_tx_req, 0, "net80211 started a TX BA negotiation");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_tx_resp_ok, CTLFLAG_RD,
+    &uwifi_sc.ampdu_tx_resp_ok, 0, "peer accepted a TX BA session");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_tx_nak, CTLFLAG_RD,
+    &uwifi_sc.ampdu_tx_nak, 0, "peer refused a TX BA session");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_tx_timeout, CTLFLAG_RD,
+    &uwifi_sc.ampdu_tx_timeout, 0, "TX BA negotiation timed out");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_tx_stop, CTLFLAG_RD,
+    &uwifi_sc.ampdu_tx_stop, 0, "TX BA session torn down");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_rx_start, CTLFLAG_RD,
+    &uwifi_sc.ampdu_rx_start, 0, "receive-side BA session started");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_rx_stop, CTLFLAG_RD,
+    &uwifi_sc.ampdu_rx_stop, 0, "receive-side BA session stopped");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ampdu_marked, CTLFLAG_RD,
+    &uwifi_sc.ampdu_marked, 0,
+    "TX frames net80211 marked as part of an A-MPDU");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ba_cmd, CTLFLAG_RD, &uwifi_sc.ba_cmd, 0,
+    "BA_START commands received from the daemon");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ba_cmd_hit, CTLFLAG_RD,
+    &uwifi_sc.ba_cmd_hit, 0, "BA_START commands that reached a station");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ba_cmd_busy, CTLFLAG_RD,
+    &uwifi_sc.ba_cmd_busy, 0,
+    "BA_START commands for a TID already negotiating or running");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, beacon_tpl, CTLFLAG_RD,
+    &uwifi_sc.beacon_tpl, 0, "beacon template events emitted");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ap_run, CTLFLAG_RD, &uwifi_sc.ap_run, 0,
+    "APCFG events emitted");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, ap_stop, CTLFLAG_RD, &uwifi_sc.ap_stop, 0,
+    "AP_STOP events emitted");
 
 static void uwifi_parent(struct ieee80211com *);
 static int uwifi_wme_update(struct ieee80211com *);
@@ -374,6 +468,14 @@ static void uwifi_newassoc(struct ieee80211_node *, int);
 static void uwifi_node_free(struct ieee80211_node *);
 static void uwifi_tx_trace(struct uwifi_softc *, struct ieee80211_node *,
     struct mbuf *, int);
+static void uwifi_evt_ba(struct uwifi_softc *, uint8_t, const uint8_t[6],
+    uint8_t, uint16_t, uint16_t);
+static void uwifi_evt_apcfg(struct uwifi_softc *, struct ieee80211vap *);
+static void uwifi_evt_ap_stop(struct uwifi_softc *);
+static void uwifi_evt_beacon(struct uwifi_softc *, struct mbuf *);
+static void uwifi_evt_ba_stop_all(struct uwifi_softc *,
+    struct ieee80211_node *);
+static void uwifi_ba_task(void *, int);
 static struct ieee80211vap *uwifi_vap_create(struct ieee80211com *,
     const char[IFNAMSIZ], int, enum ieee80211_opmode, int,
     const uint8_t[IEEE80211_ADDR_LEN], const uint8_t[IEEE80211_ADDR_LEN]);
@@ -459,7 +561,7 @@ uwifi_evt_note(struct uwifi_softc *sc, bool ok)
  */
 static bool
 uwifi_evt_tx(struct uwifi_softc *sc, struct mbuf *m, uint64_t cookie,
-    uint32_t flags, uint16_t rate, uint16_t seq)
+    uint32_t flags, uint16_t rate, uint16_t seq, uint8_t tid)
 {
 	struct nl_writer nw;
 	struct nl_writer *w;
@@ -471,9 +573,9 @@ uwifi_evt_tx(struct uwifi_softc *sc, struct mbuf *m, uint64_t cookie,
 		atomic_add_int(&sc->evt_tx_fail_len, 1);
 		return (false);
 	}
-	payload = 16 + len;	/* frame + cookie + flags + rate + seq */
+	payload = 16 + len;	/* frame + cookie + flags + rate + seq + tid */
 	w = uwifi_evt_begin(sc, UWIFI_EVT_TX, &nw,
-	    payload + 5 * (NLA_HDRLEN + 8));
+	    payload + 6 * (NLA_HDRLEN + 8));
 	if (w == NULL) {
 		atomic_add_int(&sc->evt_tx_fail_begin, 1);
 		return (false);
@@ -491,6 +593,7 @@ uwifi_evt_tx(struct uwifi_softc *sc, struct mbuf *m, uint64_t cookie,
 	nlattr_add_u32(w, UWIFI_ATTR_FLAGS, flags);
 	nlattr_add_u16(w, UWIFI_ATTR_RATE, rate);
 	nlattr_add_u16(w, UWIFI_ATTR_SEQ, seq);
+	nlattr_add_u8(w, UWIFI_ATTR_TID, tid);
 	free(buf, M_TEMP);
 	if (!uwifi_evt_end(w)) {
 		atomic_add_int(&sc->evt_tx_fail_send, 1);
@@ -681,6 +784,427 @@ uwifi_evt_sta(struct uwifi_softc *sc, uint8_t cmd, struct ieee80211_node *ni)
 	}
 }
 
+/* ------------------------------------------------------------------ */
+/* version 4 events: the A-MPDU contract, the AP's real configuration   */
+/* and the beacon template                                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A block-ack transition.  net80211 owns the ADDBA state machine and the
+ * driver only mirrors it, so this is the driver-side half of the contract in
+ * sys/net80211/DATAPATH_TRANSMIT.md: START/OPERATIONAL/NAK/STOP for the
+ * transmit side and RX_START/RX_STOP for the receive side.  `bufsiz` is the
+ * negotiated window (what mac80211 reports to a driver as ssn/buf_size), the
+ * status is net80211's IEEE80211_STATUS_* value; both are informational for
+ * the userspace driver, which cannot change either.
+ */
+static void
+uwifi_evt_ba(struct uwifi_softc *sc, uint8_t op, const uint8_t mac[6],
+    uint8_t tid, uint16_t status, uint16_t bufsiz)
+{
+	struct nl_writer nw;
+	struct nl_writer *w;
+	bool ok = false;
+
+	w = uwifi_evt_begin(sc, UWIFI_EVT_BA, &nw, 32 + 5 * (NLA_HDRLEN + 8));
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
+		return;
+	}
+	nlattr_add(w, UWIFI_ATTR_MAC, 6, mac);
+	nlattr_add_u8(w, UWIFI_ATTR_TID, tid);
+	nlattr_add_u8(w, UWIFI_ATTR_BA_OP, op);
+	nlattr_add_u16(w, UWIFI_ATTR_BA_STATUS, status);
+	nlattr_add_u16(w, UWIFI_ATTR_BA_BUFSIZ, bufsiz);
+	ok = uwifi_evt_end(w);
+	uwifi_evt_note(sc, ok);
+}
+
+/*
+ * Tell the daemon a peer is gone.  net80211 frees the node without walking
+ * its aggregation state, so a session that was running would stay latched in
+ * the userspace driver's per-station record and keep AGG_EN on for a peer
+ * that no longer exists.  The receive side is reported too: the mirror is
+ * symmetric.
+ */
+static void
+uwifi_evt_ba_stop_all(struct uwifi_softc *sc, struct ieee80211_node *ni)
+{
+	int tid;
+
+	for (tid = 0; tid < WME_NUM_TID; tid++) {
+		struct ieee80211_tx_ampdu *tap = &ni->ni_tx_ampdu[tid];
+
+		if (IEEE80211_AMPDU_RUNNING(tap) ||
+		    IEEE80211_AMPDU_REQUESTED(tap))
+			uwifi_evt_ba(sc, UWIFI_BA_OP_STOP, ni->ni_macaddr,
+			    (uint8_t)tid, 0, 0);
+	}
+}
+
+/*
+ * The access point's real configuration, exactly what mac80211 hands a driver
+ * through bss_info_changed() + conf_tx() when an AP goes live.  Before
+ * version 4 the bridge replayed hard-coded WMM/DTIM/interval values from a
+ * test knob; this event carries what the authenticator actually configured.
+ * It is emitted when the AP reaches RUN and again whenever net80211's WME
+ * parameters change (uwifi_wme_update), which is mac80211's conf_tx timing.
+ */
+static void
+uwifi_evt_apcfg(struct uwifi_softc *sc, struct ieee80211vap *vap)
+{
+	struct nl_writer nw;
+	struct nl_writer *w;
+	struct ieee80211com *ic = vap->iv_ic;
+	struct ieee80211_node *ni = vap->iv_bss;
+	struct uwifi_edca edca[WME_NUM_AC];
+	uint8_t ssid[32];
+	uint8_t ssid_len;
+	unsigned int ac;
+	bool ok = false;
+
+	if (ni == NULL)
+		return;
+	ssid_len = ni->ni_esslen;
+	if (ssid_len > sizeof(ssid))
+		ssid_len = sizeof(ssid);
+	if (ssid_len != 0)
+		memcpy(ssid, ni->ni_essid, ssid_len);
+	for (ac = 0; ac < WME_NUM_AC; ac++) {
+		const struct wmeParams *p =
+		    &ic->ic_wme.wme_bssChanParams.cap_wmeParams[ac];
+
+		memset(&edca[ac], 0, sizeof(edca[ac]));
+		/* net80211 stores log2(cw); mac80211's queue params are linear */
+		edca[ac].cw_min = (uint16_t)((1u << p->wmep_logcwmin) - 1u);
+		edca[ac].cw_max = (uint16_t)((1u << p->wmep_logcwmax) - 1u);
+		edca[ac].aifs = p->wmep_aifsn;
+		/* both sides count TXOP in 32 us units */
+		edca[ac].txop = p->wmep_txopLimit;
+	}
+	w = uwifi_evt_begin(sc, UWIFI_EVT_APCFG, &nw,
+	    96 + 2 * (NLA_HDRLEN + 32) + 8 * (NLA_HDRLEN + 8));
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
+		return;
+	}
+	if (ssid_len != 0)
+		nlattr_add(w, UWIFI_ATTR_SSID, ssid_len, ssid);
+	nlattr_add(w, UWIFI_ATTR_BSSID, 6, ni->ni_bssid);
+	nlattr_add_u16(w, UWIFI_ATTR_INTVAL, ni->ni_intval);
+	nlattr_add_u8(w, UWIFI_ATTR_DTIM, vap->iv_dtim_period);
+	nlattr_add_u32(w, UWIFI_ATTR_HT_FLAGS, vap->iv_flags_ht);
+	nlattr_add(w, UWIFI_ATTR_EDCA, sizeof(edca), edca);
+	ok = uwifi_evt_end(w);
+	if (ok)
+		atomic_add_int(&sc->ap_run, 1);
+	uwifi_evt_note(sc, ok);
+}
+
+static void
+uwifi_evt_ap_stop(struct uwifi_softc *sc)
+{
+	struct nl_writer nw;
+	struct nl_writer *w;
+	bool ok = false;
+
+	w = uwifi_evt_begin(sc, UWIFI_EVT_AP_STOP, &nw, 0);
+	if (w != NULL)
+		ok = uwifi_evt_end(w);
+	if (ok)
+		atomic_add_int(&sc->ap_stop, 1);
+	uwifi_evt_note(sc, ok);
+}
+
+/* First octet of each element, walking from the beacon's fixed fields. */
+static uint16_t
+uwifi_tim_offset(struct mbuf *m)
+{
+	int off, end;
+
+	if (m->m_pkthdr.len < 36)
+		return (0);
+	off = 36;			/* 24 hdr + 12 fixed fields */
+	end = m->m_pkthdr.len;
+	while (off + 2 <= end) {
+		uint8_t ie[2];
+
+		m_copydata(m, off, 2, ie);
+		if (ie[0] == 5)		/* IEEE80211_ELEMID_TIM */
+			return ((uint16_t)off);
+		if (ie[1] == 0 && ie[0] == 0)	/* padding to the frame end */
+			break;
+		off += 2 + ie[1];
+	}
+	return (0);
+}
+
+/*
+ * The beacon template net80211 built.  The frame's timestamp field is zeroed
+ * by net80211 ("set by hardware/driver") and the userspace driver wants the
+ * template, not a particular beacon period's stamp, so the copy handed over
+ * keeps the zero.  Sent only when the template content changed, not once per
+ * beacon period: the timer holds the current template in uvp->bcn_mbuf and
+ * ieee80211_beacon_update() rewrites the dynamic IEs (TIM, CSA, ...) in place.
+ */
+static void
+uwifi_evt_beacon(struct uwifi_softc *sc, struct mbuf *m)
+{
+	struct nl_writer nw;
+	struct nl_writer *w;
+	uint32_t len = m->m_pkthdr.len;
+	uint8_t *buf;
+	bool ok = false;
+
+	if (len == 0 || len > UWIFI_FRAME_MAX)
+		return;
+	w = uwifi_evt_begin(sc, UWIFI_EVT_BEACON, &nw,
+	    24 + len + 2 * (NLA_HDRLEN + 8));
+	if (w == NULL) {
+		uwifi_evt_note(sc, false);
+		return;
+	}
+	buf = malloc(len, M_TEMP, M_NOWAIT);
+	if (buf == NULL) {
+		nlmsg_abort(w);
+		(void)nlmsg_flush(w);
+		uwifi_evt_note(sc, false);
+		return;
+	}
+	m_copydata(m, 0, len, buf);
+	memset(buf + 24, 0, 8);		/* the timestamp belongs to the air */
+	nlattr_add(w, UWIFI_ATTR_FRAME, len, buf);
+	nlattr_add_u16(w, UWIFI_ATTR_TIM_OFFSET, uwifi_tim_offset(m));
+	free(buf, M_TEMP);
+	ok = uwifi_evt_end(w);
+	if (ok)
+		atomic_add_int(&sc->beacon_tpl, 1);
+	uwifi_evt_note(sc, ok);
+}
+
+/* ------------------------------------------------------------------ */
+/* the A-MPDU driver-side contract: net80211 owns the state machine,   */
+/* these hooks mirror it to the userspace driver and count it          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * net80211 asks this before it starts a session (ieee80211_output.c) and
+ * lets the driver override the policy.  The default policy is a per-AC
+ * traffic threshold: BE needs 64 pps.  An AP queue that cannot exceed that
+ * rate can therefore never start a session through the output path, which is
+ * precisely what the AP-mode capture shows (49 fps, no ADDBA request from the
+ * AP).  hw.uwifi.ampdu_min_pps lowers the bar for the driver's own request
+ * without touching net80211's policy: it is a diagnostic override, 0 keeps
+ * the platform default.
+ */
+static int
+uwifi_ampdu_enable(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap)
+{
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+
+	if (uwifi_ampdu_min_pps > 0 &&
+	    tap->txa_avgpps >= (u_int)uwifi_ampdu_min_pps)
+		return (1);
+	if (sc->default_ampdu_enable == NULL)
+		return (0);
+	return (sc->default_ampdu_enable(ni, tap));
+}
+
+/*
+ * The ADDBA request is about to leave: this is mac80211's
+ * drv_ampdu_action(IEEE80211_AMPDU_TX_START) moment, the point a driver learns
+ * a session is being negotiated.  The state block is set up first (the default
+ * hook), then the userspace mirror is told.
+ */
+static int
+uwifi_addba_request(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap,
+    int dialogtoken, int baparamset, int batimeout)
+{
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+	int ret = 1;
+
+	if (sc->default_addba_request != NULL)
+		ret = sc->default_addba_request(ni, tap, dialogtoken,
+		    baparamset, batimeout);
+	if (ret != 0) {
+		atomic_add_int(&sc->ampdu_tx_req, 1);
+		uwifi_evt_ba(sc, UWIFI_BA_OP_START, ni->ni_macaddr,
+		    (uint8_t)(tap->txa_tid & 0xf), 0,
+		    (uint16_t)tap->txa_wnd);
+	}
+	return (ret);
+}
+
+/*
+ * The peer answered.  mac80211 turns this into
+ * drv_ampdu_action(IEEE80211_AMPDU_TX_OPERATIONAL) when the status is
+ * success; a refusal is what makes a driver back off, and net80211's own
+ * backoff (txa_attempts / txa_nextrequest) already does that for us.
+ */
+static int
+uwifi_addba_response(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap,
+    int status, int baparamset, int batimeout)
+{
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+	int ret = 1;
+
+	if (sc->default_addba_response != NULL)
+		ret = sc->default_addba_response(ni, tap, status, baparamset,
+		    batimeout);
+	if (status == IEEE80211_STATUS_SUCCESS) {
+		atomic_add_int(&sc->ampdu_tx_resp_ok, 1);
+		uwifi_evt_ba(sc, UWIFI_BA_OP_OPERATIONAL, ni->ni_macaddr,
+		    (uint8_t)(tap->txa_tid & 0xf), (uint16_t)status,
+		    (uint16_t)tap->txa_wnd);
+	} else {
+		atomic_add_int(&sc->ampdu_tx_nak, 1);
+		uwifi_evt_ba(sc, UWIFI_BA_OP_NAK, ni->ni_macaddr,
+		    (uint8_t)(tap->txa_tid & 0xf), (uint16_t)status, 0);
+	}
+	return (ret);
+}
+
+static void
+uwifi_addba_response_timeout(struct ieee80211_node *ni,
+    struct ieee80211_tx_ampdu *tap)
+{
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+
+	atomic_add_int(&sc->ampdu_tx_timeout, 1);
+	uwifi_evt_ba(sc, UWIFI_BA_OP_NAK, ni->ni_macaddr,
+	    (uint8_t)(tap->txa_tid & 0xf),
+	    (uint16_t)IEEE80211_STATUS_UNSPECIFIED, 0);
+	if (sc->default_addba_response_timeout != NULL)
+		sc->default_addba_response_timeout(ni, tap);
+}
+
+static void
+uwifi_addba_stop(struct ieee80211_node *ni, struct ieee80211_tx_ampdu *tap)
+{
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+
+	atomic_add_int(&sc->ampdu_tx_stop, 1);
+	uwifi_evt_ba(sc, UWIFI_BA_OP_STOP, ni->ni_macaddr,
+	    (uint8_t)(tap->txa_tid & 0xf), 0, 0);
+	if (sc->default_addba_stop != NULL)
+		sc->default_addba_stop(ni, tap);
+}
+
+/*
+ * The receive side.  The peer's ADDBA request names the TID in its parameter
+ * set (bits 2..5); the stop hook carries no parameter set, so its event's TID
+ * is 0 and exists only to keep a gate honest about the transition count.
+ */
+static int
+uwifi_ampdu_rx_start(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap,
+    int baparamset, int batimeout, int baseqctl)
+{
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+	int ret = 1;
+
+	(void)batimeout;
+	(void)baseqctl;
+	atomic_add_int(&sc->ampdu_rx_start, 1);
+	uwifi_evt_ba(sc, UWIFI_BA_OP_RX_START, ni->ni_macaddr,
+	    (uint8_t)((baparamset >> 2) & 0x0f), 0, (uint16_t)rap->rxa_wnd);
+	if (sc->default_ampdu_rx_start != NULL)
+		ret = sc->default_ampdu_rx_start(ni, rap, baparamset, batimeout,
+		    baseqctl);
+	return (ret);
+}
+
+static void
+uwifi_ampdu_rx_stop(struct ieee80211_node *ni, struct ieee80211_rx_ampdu *rap)
+{
+	struct uwifi_softc *sc = ni->ni_ic->ic_softc;
+
+	atomic_add_int(&sc->ampdu_rx_stop, 1);
+	uwifi_evt_ba(sc, UWIFI_BA_OP_RX_STOP, ni->ni_macaddr, 0, 0, 0);
+	if (sc->default_ampdu_rx_stop != NULL)
+		sc->default_ampdu_rx_stop(ni, rap);
+}
+
+/* ------------------------------------------------------------------ */
+/* BA_START command: the driver-initiated session start                */
+/* ------------------------------------------------------------------ */
+
+struct uwifi_ba_req {
+	uint8_t			mac[6];
+	uint8_t			tid;
+	STAILQ_ENTRY(uwifi_ba_req) next;
+};
+
+/*
+ * Runs on the net80211 state taskqueue (ic_tq), like the receive path: the
+ * ADDBA request it may send goes through the output path and touches node
+ * state, so it must serialise with the state machine rather than run on the
+ * netlink taskqueue.
+ */
+static void
+uwifi_ba_task(void *arg, int pending)
+{
+	struct uwifi_softc *sc = arg;
+	struct ieee80211com *ic = &sc->ic;
+	struct uwifi_ba_req *req;
+	struct ieee80211_node *ni;
+	struct ieee80211_tx_ampdu *tap;
+	struct ieee80211vap *vap;
+
+	(void)pending;
+	for (;;) {
+		mtx_lock(&sc->sc_mtx);
+		req = STAILQ_FIRST(&sc->baq);
+		if (req != NULL)
+			STAILQ_REMOVE_HEAD(&sc->baq, next);
+		mtx_unlock(&sc->sc_mtx);
+		if (req == NULL)
+			break;
+		ni = NULL;
+		IEEE80211_LOCK(ic);
+		/* One port, one vap in practice; walk them so the station role
+		 * (peer = iv_bss, not in ic_sta) works the same way. */
+		ni = ieee80211_find_node(&ic->ic_sta, req->mac);
+		if (ni == NULL) {
+			TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
+				if (vap->iv_bss != NULL &&
+				    IEEE80211_ADDR_EQ(vap->iv_bss->ni_macaddr,
+				    req->mac)) {
+					ni = vap->iv_bss;
+					break;
+				}
+			}
+		}
+		if (ni == NULL) {
+			IEEE80211_UNLOCK(ic);
+			free(req, M_TEMP);
+			continue;
+		}
+		atomic_add_int(&sc->ba_cmd_hit, 1);
+		tap = &ni->ni_tx_ampdu[req->tid];
+		if (IEEE80211_AMPDU_REQUESTED(tap)) {
+			/*
+			 * Already negotiating or running: answer with the
+			 * current state instead of sending a second ADDBA
+			 * request.  A gate can then see a repeated request
+			 * without a second exchange on the air.
+			 */
+			atomic_add_int(&sc->ba_cmd_busy, 1);
+			if (IEEE80211_AMPDU_RUNNING(tap))
+				uwifi_evt_ba(sc, UWIFI_BA_OP_OPERATIONAL,
+				    ni->ni_macaddr, req->tid, 0,
+				    (uint16_t)tap->txa_wnd);
+		} else if (ieee80211_ampdu_request(ni, tap) == 0) {
+			/* the request could not be set up; net80211 backs off */
+			atomic_add_int(&sc->ampdu_tx_nak, 1);
+			uwifi_evt_ba(sc, UWIFI_BA_OP_NAK, ni->ni_macaddr,
+			    req->tid, (uint16_t)IEEE80211_STATUS_UNSPECIFIED,
+			    0);
+		}
+		IEEE80211_UNLOCK(ic);
+		free(req, M_TEMP);
+	}
+}
+
 /*
  * The removal event needs no capability set: the daemon looks the station up
  * by MAC in the table the STA_ADD built and tears it down there.  Emitting it
@@ -793,14 +1317,45 @@ uwifi_tx_count_frame(struct uwifi_softc *sc, struct mbuf *m)
 		atomic_add_int(&sc->tx_data, 1);
 }
 
+/*
+ * The QoS traffic id the frame belongs to, read from the 802.11 header.  The
+ * tunnel carries it so the userspace driver can select the same per-TID
+ * transmit queue mac80211's ieee80211_get_txq() would have selected; deriving
+ * it from the driver's own view of the AC is what left every AP data frame on
+ * the voice queue (a freshly allocated skb carries priority 0 = AC_VO).
+ */
+static uint8_t
+uwifi_tid_from_frame(struct mbuf *m)
+{
+	struct ieee80211_frame wh;
+	size_t hlen;
+	uint8_t qos[2];
+
+	if (m->m_pkthdr.len < (int)sizeof(wh))
+		return (0);
+	m_copydata(m, 0, sizeof(wh), &wh);
+	if ((wh.i_fc[0] & IEEE80211_FC0_TYPE_MASK) != IEEE80211_FC0_TYPE_DATA)
+		return (0);
+	if ((wh.i_fc[0] & IEEE80211_FC0_SUBTYPE_QOS_DATA) == 0)
+		return (0);
+	hlen = sizeof(wh);
+	if ((wh.i_fc[1] & IEEE80211_FC1_DIR_MASK) == IEEE80211_FC1_DIR_DSTODS)
+		hlen += IEEE80211_ADDR_LEN;
+	if (m->m_pkthdr.len < (int)(hlen + 2))
+		return (0);
+	m_copydata(m, (int)hlen, 2, qos);
+	return ((uint8_t)(qos[0] & 0x0f));
+}
+
 static int
 uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
-    struct mbuf *m, int raw)
+    struct mbuf *m, int raw, uint16_t rate_hint)
 {
 	struct uwifi_tx *tx;
 	uint16_t rate = 0;
 	uint16_t seq = 0;
 	uint32_t flags = 0;
+	uint8_t tid;
 	bool ok;
 
 	if (m->m_pkthdr.len < 24 || m->m_pkthdr.len > UWIFI_FRAME_MAX)
@@ -840,13 +1395,35 @@ uwifi_tx_start(struct uwifi_softc *sc, struct ieee80211_node *ni,
 		if (ni->ni_macaddr[0] & 0x01)
 			flags |= UWIFI_TX_F_NOACK;
 	}
+	/*
+	 * A raw transmit (ic_raw_xmit) carries its own rate request - the
+	 * management/action frames net80211 builds and the BPF inject path
+	 * both fill it in - and that request is the frame's, not the node's
+	 * running rate: honour it, exactly as a mac80211 driver reads
+	 * info->control.rates[0].
+	 */
+	if (rate_hint != 0)
+		rate = rate_hint;
 	if (raw)
 		flags |= UWIFI_TX_F_RAW;
 	if (m->m_pkthdr.len >= 24 && (m->m_data[0] & 0x0c) == 0)
 		flags |= UWIFI_TX_F_MGMT;
+	/*
+	 * net80211 marks a frame it means to send as part of an A-MPDU with
+	 * M_AMPDU_MPDU (ieee80211_output.c, once the BA session is RUNNING).
+	 * That mark is the platform's per-frame aggregation truth and the only
+	 * thing the driver-side descriptor's AGG_EN may be built from; losing
+	 * it in the tunnel is why every AP data frame went out as a single
+	 * MPDU with AGG_EN clear.
+	 */
+	if ((m->m_flags & M_AMPDU_MPDU) != 0) {
+		flags |= UWIFI_TX_F_AMPDU;
+		atomic_add_int(&sc->ampdu_marked, 1);
+	}
 	if ((m->m_flags & M_TXCB) != 0 || raw)
 		flags |= UWIFI_TX_F_RAW;
-	ok = uwifi_evt_tx(sc, m, tx->cookie, flags, rate, seq);
+	tid = uwifi_tid_from_frame(m);
+	ok = uwifi_evt_tx(sc, m, tx->cookie, flags, rate, seq, tid);
 	if (!ok) {
 		/*
 		 * The event never reached the writer.  Undo the queue entry and
@@ -902,7 +1479,7 @@ uwifi_transmit(struct ieee80211com *ic, struct mbuf *m)
 		if (k == NULL)
 			return (ENOBUFS);	/* caller frees ni + m */
 	}
-	error = uwifi_tx_start(sc, ni, m, 0);
+	error = uwifi_tx_start(sc, ni, m, 0, 0);
 	if (error != 0)
 		return (error);			/* caller frees ni + m */
 	/*
@@ -938,7 +1515,8 @@ uwifi_raw_xmit(struct ieee80211_node *ni, struct mbuf *m,
 			return (ENOBUFS);
 		}
 	}
-	error = uwifi_tx_start(sc, ni, m, 1);
+	error = uwifi_tx_start(sc, ni, m, 1,
+	    params != NULL ? params->ibp_rate0 : 0);
 	if (error != 0) {
 		/*
 		 * ic_raw_xmit() ownership: on error ieee80211_raw_output()
@@ -1453,10 +2031,23 @@ uwifi_vap_delete(struct ieee80211vap *vap)
  * driver must supply one.  The virtual radio has no hardware WME registers:
  * the HAL's rtw88 owns the EDCA configuration, so this is a no-op.
  */
+/*
+ * net80211 calls this when the WME/EDCA parameters change - for an access
+ * point that is hostapd configuring the queues, which mac80211 reports to a
+ * driver as conf_tx().  Emit the vif configuration again so the userspace
+ * driver programs the same EDCA the beacon advertises.
+ */
 static int
 uwifi_wme_update(struct ieee80211com *ic)
 {
-	(void)ic;
+	struct uwifi_softc *sc = ic->ic_softc;
+	struct ieee80211vap *vap;
+
+	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next) {
+		if (vap->iv_opmode == IEEE80211_M_HOSTAP &&
+		    ((struct uwifi_vap *)vap)->ap_running)
+			uwifi_evt_apcfg(sc, vap);
+	}
 	return (0);
 }
 
@@ -1494,6 +2085,34 @@ uwifi_beacon_ticks(struct ieee80211vap *vap)
 	return (intval > 0 ? intval : 1);
 }
 
+/* FNV-1a over the template's *content*, to tell "the template changed" from
+ * "another beacon period went by".  The hash starts past the 802.11 header and
+ * the timestamp (offset 32 = the frame body from the beacon-interval field),
+ * because the header carries the per-frame sequence number and the timestamp
+ * is per-period: hashing them makes every beacon look like a template change
+ * and turns the event into a per-period BSS_CHANGED_BEACON (measured on the
+ * first v4 boot: 785 template events, 796 bss_changed calls). */
+static uint32_t
+uwifi_beacon_fp(struct mbuf *m)
+{
+	uint32_t h = 2166136261u;
+	uint8_t buf[128];
+	int off, end, n, i;
+
+	end = m->m_pkthdr.len;
+	for (off = 32; off < end; off += n) {
+		n = end - off;
+		if (n > (int)sizeof(buf))
+			n = (int)sizeof(buf);
+		m_copydata(m, off, n, buf);
+		for (i = 0; i < n; i++) {
+			h ^= buf[i];
+			h *= 16777619u;
+		}
+	}
+	return (h);
+}
+
 /*
  * One beacon period.  Runs on the net80211 taskqueue (ic_tq), serialised with
  * the state machine and the receive path.  The frame is rebuilt from the live
@@ -1509,6 +2128,7 @@ uwifi_beacon_task(void *arg, int pending)
 	struct ieee80211com *ic = vap->iv_ic;
 	struct uwifi_softc *sc = ic->ic_softc;
 	struct mbuf *m, *copy;
+	uint32_t fp;
 	int running, dirty;
 
 	(void)pending;
@@ -1544,6 +2164,18 @@ uwifi_beacon_task(void *arg, int pending)
 		}
 		(void)ieee80211_beacon_update(vap->iv_bss, uvp->bcn_mbuf, 0);
 	}
+	/*
+	 * Hand the driver the template, not every period's frame.  The
+	 * reserved-page path downloads the beacon once and keeps it; what it
+	 * needs to know is when the content changed (a client entering power
+	 * save rewrites the TIM, a key change rewrites the RSN element).
+	 */
+	fp = uwifi_beacon_fp(uvp->bcn_mbuf);
+	if (!uvp->bcn_fp_valid || fp != uvp->bcn_fp) {
+		uvp->bcn_fp = fp;
+		uvp->bcn_fp_valid = 1;
+		uwifi_evt_beacon(sc, uvp->bcn_mbuf);
+	}
 	m = uvp->bcn_mbuf;
 	copy = m_copym(m, 0, M_COPYALL, M_NOWAIT);
 	if (copy == NULL) {
@@ -1551,7 +2183,7 @@ uwifi_beacon_task(void *arg, int pending)
 		goto rearm;
 	}
 	uwifi_beacon_tsf(copy);
-	if (uwifi_tx_start(sc, NULL, copy, 1) != 0) {
+	if (uwifi_tx_start(sc, NULL, copy, 1, 0) != 0) {
 		atomic_add_int(&sc->bcn_fail, 1);
 		/* on error the caller keeps ownership of the mbuf */
 		m_freem(copy);
@@ -1604,8 +2236,13 @@ uwifi_node_free(struct ieee80211_node *ni)
 	if (vap != NULL && vap->iv_opmode == IEEE80211_M_HOSTAP &&
 	    ni != vap->iv_bss &&
 	    (ni->ni_associd != 0 ||
-	     (ni->ni_flags & IEEE80211_NODE_ASSOCID) != 0))
+	     (ni->ni_flags & IEEE80211_NODE_ASSOCID) != 0)) {
 		uwifi_evt_sta_mac(sc, UWIFI_EVT_STA_REMOVE, ni->ni_macaddr);
+		/* net80211 frees the node without stopping its BA sessions; the
+		 * userspace mirror must not keep aggregation latched for a peer
+		 * that is gone. */
+		uwifi_evt_ba_stop_all(sc, ni);
+	}
 	freefn = sc->default_node_free;
 	if (freefn != NULL && freefn != uwifi_node_free)
 		freefn(ni);
@@ -1658,6 +2295,15 @@ uwifi_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 				mtx_lock(&sc->sc_mtx);
 				uvp->bcn_running = 1;
 				mtx_unlock(&sc->sc_mtx);
+				/*
+				 * The AP's real configuration: same moment
+				 * mac80211 calls start_ap()/bss_info_changed()
+				 * and conf_tx().  The bridge used to replay
+				 * hard-coded values from a knob; this is the
+				 * authenticator's own configuration.
+				 */
+				uvp->ap_running = 1;
+				uwifi_evt_apcfg(sc, vap);
 				taskqueue_enqueue_timeout(vap->iv_ic->ic_tq,
 				    &uvp->bcn_task, 1);
 			} else if (vap->iv_opmode == IEEE80211_M_STA &&
@@ -1672,6 +2318,10 @@ uwifi_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 				mtx_lock(&sc->sc_mtx);
 				uvp->bcn_running = 0;
 				mtx_unlock(&sc->sc_mtx);
+				if (uvp->ap_running) {
+					uvp->ap_running = 0;
+					uwifi_evt_ap_stop(sc);
+				}
 			}
 			break;
 		default:
@@ -1708,11 +2358,28 @@ static int
 uwifi_genl_attach(struct nlmsghdr *hdr, struct nl_pstate *npt)
 {
 	struct uwifi_softc *sc = &uwifi_sc;
+	struct genlmsghdr *ghdr;
 	struct nlattr *a;
 
 	(void)npt;
+	/*
+	 * The generic-netlink core does not compare a command's protocol
+	 * version with the family's (it only stores the family version and
+	 * reports it), so the tunnel enforces its own contract here: a
+	 * half-version daemon must not attach and then run with missing
+	 * semantics (version 4 added the A-MPDU and AP-configuration
+	 * attributes; a version 3 daemon would silently drop all of them).
+	 */
+	ghdr = (struct genlmsghdr *)((char *)hdr + NLMSG_HDRLEN);
+	if (ghdr->version != UWIFI_GENL_VERSION) {
+		printf("uwifi: daemon speaks protocol %u, kernel expects %u; "
+		    "refusing attach\n", (unsigned)ghdr->version,
+		    (unsigned)UWIFI_GENL_VERSION);
+		return (EPROTO);
+	}
 	if (!sc->daemon_up)
-		printf("uwifi: daemon attached\n");
+		printf("uwifi: daemon attached (protocol %u)\n",
+		    (unsigned)ghdr->version);
 	a = uwifi_attr_find(hdr, UWIFI_ATTR_MAC);
 	mtx_lock(&sc->sc_mtx);
 	if (a != NULL && NLA_DATA_LEN(a) >= 6)
@@ -1802,6 +2469,50 @@ uwifi_genl_tx_done(struct nlmsghdr *hdr, struct nl_pstate *npt)
 	return (0);
 }
 
+/*
+ * BA_START: the driver-side session request.  net80211's own start path is
+ * traffic-gated per AC (64 pps for BE) and an AP queue whose throughput is
+ * held down by that very lack of aggregation never crosses it; the driver
+ * knows a queue has frames and asks here, which is what mac80211's
+ * ieee80211_start_tx_ba_session() does for a driver-initiated start.  The
+ * request is handled on the net80211 taskqueue (see uwifi_ba_task).
+ */
+static int
+uwifi_genl_ba_start(struct nlmsghdr *hdr, struct nl_pstate *npt)
+{
+	struct uwifi_softc *sc = &uwifi_sc;
+	struct uwifi_ba_req *req;
+	struct nlattr *a;
+	uint8_t tid;
+
+	(void)npt;
+	a = uwifi_attr_find(hdr, UWIFI_ATTR_MAC);
+	if (a == NULL || NLA_DATA_LEN(a) < 6)
+		return (EINVAL);
+	req = malloc(sizeof(*req), M_TEMP, M_NOWAIT);
+	if (req == NULL)
+		return (ENOMEM);
+	memset(req, 0, sizeof(*req));
+	memcpy(req->mac, NLA_DATA(a), 6);
+	a = uwifi_attr_find(hdr, UWIFI_ATTR_TID);
+	if (a == NULL || NLA_DATA_LEN(a) < 1) {
+		free(req, M_TEMP);
+		return (EINVAL);
+	}
+	tid = *(uint8_t *)NLA_DATA(a);
+	if (tid >= WME_NUM_TID) {
+		free(req, M_TEMP);
+		return (EINVAL);
+	}
+	req->tid = tid;
+	atomic_add_int(&sc->ba_cmd, 1);
+	mtx_lock(&sc->sc_mtx);
+	STAILQ_INSERT_TAIL(&sc->baq, req, next);
+	mtx_unlock(&sc->sc_mtx);
+	ieee80211_runtask(&sc->ic, &sc->ba_task);
+	return (0);
+}
+
 static const struct genl_cmd uwifi_cmds[] = {
 	{ .cmd_num = UWIFI_CMD_ATTACH, .cmd_name = "attach",
 	  .cmd_cb = uwifi_genl_attach },
@@ -1811,6 +2522,8 @@ static const struct genl_cmd uwifi_cmds[] = {
 	  .cmd_cb = uwifi_genl_rx },
 	{ .cmd_num = UWIFI_CMD_TX_DONE, .cmd_name = "tx_done",
 	  .cmd_cb = uwifi_genl_tx_done },
+	{ .cmd_num = UWIFI_CMD_BA_START, .cmd_name = "ba_start",
+	  .cmd_cb = uwifi_genl_ba_start },
 };
 
 static int
@@ -1857,8 +2570,10 @@ uwifi_attach(void)
 	TAILQ_INIT(&sc->txq);
 	STAILQ_INIT(&sc->rxq);
 	STAILQ_INIT(&sc->txdoneq);
+	STAILQ_INIT(&sc->baq);
 	TASK_INIT(&sc->rx_task, 0, uwifi_rx_task, sc);
 	TASK_INIT(&sc->txdone_task, 0, uwifi_txdone_task, sc);
+	TASK_INIT(&sc->ba_task, 0, uwifi_ba_task, sc);
 
 	error = uwifi_genl_register(sc);
 	if (error != 0) {
@@ -1886,6 +2601,26 @@ uwifi_attach(void)
 	    IEEE80211_C_SHSLOT | IEEE80211_C_TXPMGT;
 	if (uwifi_no_shpreamble)
 		ic->ic_caps &= ~IEEE80211_C_SHPREAMBLE;
+	/*
+	 * The HT capabilities are the driver's declaration of what the radio
+	 * and the driver can do.  net80211 derives the per-vap A-MPDU TX policy
+	 * from them (`ieee80211_ht.c: if (vap->iv_htcaps &
+	 * IEEE80211_HTC_AMPDU) vap->iv_flags_ht |= IEEE80211_FHT_AMPDU_TX`),
+	 * and the transmit path only marks a frame as part of an A-MPDU when
+	 * that vap flag is set (`ieee80211_output.c: do_ampdu`).  Without
+	 * IEEE80211_HTC_AMPDU the access point comes up with `-ampdutx`, so no
+	 * AP data frame is ever handed down as an A-MPDU (measured 2026-12-02:
+	 * `ampdu_marked=0` with a running BA session).
+	 *
+	 * Declaring it is not enabled by default yet: the first image that did
+	 * (2026-12-02 17:05, module 284651b3) brought the AP's data path down -
+	 * ping 0/20, board-shell unresponsive for 2x120 s, iperf invalid - while
+	 * the platform started marking frames (`ampdu_tx=21`).  The failure mode
+	 * is not diagnosed (candidate: a frame marked for aggregation while the
+	 * peer has no matching block-ack agreement, e.g. a stale session across
+	 * re-association).  Until it is, the capability stays undeclared here; the
+	 * measurement record lives outside this source tree.
+	 */
 	ic->ic_htcaps = IEEE80211_HTCAP_SHORTGI20 |
 	    IEEE80211_HTCAP_MAXAMSDU_3839 | IEEE80211_HTC_HT;
 	ic->ic_txstream = 1;
@@ -1912,6 +2647,28 @@ uwifi_attach(void)
 	 * reads.  The ordering matches the other drivers (for example rtwn).
 	 */
 	ic->ic_getradiocaps = uwifi_getradiocaps;
+	/*
+	 * The A-MPDU driver-side contract.  ieee80211_ifattach() installed
+	 * net80211's defaults (ieee80211_ampdu_enable / addba_* in
+	 * ieee80211_ht.c); keep them and wrap them so the userspace driver is
+	 * told about every transition - the same points at which mac80211
+	 * calls drv_ampdu_action().  Overriding instead of wrapping would throw
+	 * away net80211's own timers, retries and backoff.
+	 */
+	sc->default_ampdu_enable = ic->ic_ampdu_enable;
+	ic->ic_ampdu_enable = uwifi_ampdu_enable;
+	sc->default_addba_request = ic->ic_addba_request;
+	ic->ic_addba_request = uwifi_addba_request;
+	sc->default_addba_response = ic->ic_addba_response;
+	ic->ic_addba_response = uwifi_addba_response;
+	sc->default_addba_response_timeout = ic->ic_addba_response_timeout;
+	ic->ic_addba_response_timeout = uwifi_addba_response_timeout;
+	sc->default_addba_stop = ic->ic_addba_stop;
+	ic->ic_addba_stop = uwifi_addba_stop;
+	sc->default_ampdu_rx_start = ic->ic_ampdu_rx_start;
+	ic->ic_ampdu_rx_start = uwifi_ampdu_rx_start;
+	sc->default_ampdu_rx_stop = ic->ic_ampdu_rx_stop;
+	ic->ic_ampdu_rx_stop = uwifi_ampdu_rx_stop;
 	TIMEOUT_TASK_INIT(ic->ic_tq, &sc->tx_reap_task, 0, uwifi_tx_reap, sc);
 	taskqueue_enqueue_timeout(ic->ic_tq, &sc->tx_reap_task, hz);
 	ic->ic_raw_xmit = uwifi_raw_xmit;
@@ -1950,6 +2707,7 @@ uwifi_detach(void)
 
 	ieee80211_draintask(&sc->ic, &sc->rx_task);
 	ieee80211_draintask(&sc->ic, &sc->txdone_task);
+	ieee80211_draintask(&sc->ic, &sc->ba_task);
 	mtx_lock(&sc->sc_mtx);
 	sc->detaching = 1;
 	mtx_unlock(&sc->sc_mtx);
@@ -1972,6 +2730,14 @@ uwifi_detach(void)
 	while ((td = STAILQ_FIRST(&sc->txdoneq)) != NULL) {
 		STAILQ_REMOVE_HEAD(&sc->txdoneq, next);
 		free(td, M_TEMP);
+	}
+	{
+		struct uwifi_ba_req *br;
+
+		while ((br = STAILQ_FIRST(&sc->baq)) != NULL) {
+			STAILQ_REMOVE_HEAD(&sc->baq, next);
+			free(br, M_TEMP);
+		}
 	}
 	mtx_unlock(&sc->sc_mtx);
 	uwifi_genl_unregister(sc);
