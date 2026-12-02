@@ -42,6 +42,7 @@
 #include <net80211/ieee80211_var.h>
 #include <net80211/ieee80211_ioctl.h>
 #include <net80211/ieee80211_proto.h>
+#include <net80211/ieee80211_radiotap.h>
 
 #include <netlink/netlink.h>
 #include <netlink/netlink_ctl.h>
@@ -51,6 +52,42 @@
 
 #define UWIFI_TXQ_MAX		128
 #define UWIFI_FRAME_MAX		2400
+
+/*
+ * Radiotap headers.  A monitor tap on a wlandev needs the driver to attach a
+ * receive radiotap header (net80211 KASSERTs ic_rh != NULL when a frame is
+ * delivered to a monitor vap).  The receive set is the minimum the bench
+ * needs: frame flags (none), the channel (net80211 fills it from ic_curchan at
+ * delivery) and the antenna signal from the HAL's RX event.  The transmit
+ * header is only attached because ieee80211_radiotap_attach() wants both; this
+ * radio does not accept injected frames.
+ */
+struct uwifi_rx_radiotap_header {
+	struct ieee80211_radiotap_header wr_ihdr;
+	uint8_t		wr_flags;
+	uint8_t		wr_pad;
+	uint16_t	wr_chan_freq;
+	uint16_t	wr_chan_flags;
+	int8_t		wr_dbm_antsignal;
+	uint8_t		wr_pad2;
+} __packed __aligned(8);
+
+#define	UWIFI_RX_RADIOTAP_PRESENT				\
+	((1 << IEEE80211_RADIOTAP_FLAGS) |			\
+	 (1 << IEEE80211_RADIOTAP_CHANNEL) |			\
+	 (1 << IEEE80211_RADIOTAP_DBM_ANTSIGNAL))
+
+struct uwifi_tx_radiotap_header {
+	struct ieee80211_radiotap_header wt_ihdr;
+	uint8_t		wt_flags;
+	uint8_t		wt_pad;
+	uint16_t	wt_chan_freq;
+	uint16_t	wt_chan_flags;
+} __packed;
+
+#define	UWIFI_TX_RADIOTAP_PRESENT				\
+	((1 << IEEE80211_RADIOTAP_FLAGS) |			\
+	 (1 << IEEE80211_RADIOTAP_CHANNEL))
 
 /*
  * The userspace side maps UWIFI_ATTR_VIF_TYPE through enum uwifi_vif_type;
@@ -125,6 +162,8 @@ struct uwifi_softc {
 				    enum ieee80211_state, int);
 	void			(*default_node_free)(struct ieee80211_node *);
 	uint8_t			mac[6];
+	struct uwifi_rx_radiotap_header sc_rxtap;
+	struct uwifi_tx_radiotap_header sc_txtap;
 	uint64_t		cookie;
 	TAILQ_HEAD(, uwifi_tx)	txq;
 	int			ntx;
@@ -1162,6 +1201,17 @@ uwifi_rx_task(void *arg, int pending)
 		} else {
 			atomic_add_int(&sc->rx_short, 1);
 		}
+		/*
+		 * Monitor receive path: every frame carries the timestamp and
+		 * antenna signal the tap will show.  The channel field is
+		 * filled by net80211 from ic_curchan when the frame is handed
+		 * to the monitor vap, so the announce side only has to fill
+		 * the fields that are per frame.
+		 */
+		if (ieee80211_radiotap_active(&sc->ic)) {
+			sc->sc_rxtap.wr_flags = 0;
+			sc->sc_rxtap.wr_dbm_antsignal = rx->rssi;
+		}
 		ni = NULL;
 		if (rx->m->m_len >= sizeof(struct ieee80211_frame_min))
 			ni = ieee80211_find_rxnode(&sc->ic,
@@ -1333,6 +1383,9 @@ uwifi_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 	}
 	ieee80211_vap_attach(vap, ieee80211_media_change,
 	    ieee80211_media_status, myaddr);
+	if (opmode == IEEE80211_M_MONITOR)
+		printf("uwifi: monitor vap %s (receive filter)\n",
+		    name != NULL ? name : "monitor");
 	uwifi_evt_vif(sc, UWIFI_EVT_VIF_ADD, (uint8_t)opmode, myaddr);
 	return (vap);
 }
@@ -1564,12 +1617,21 @@ uwifi_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 	if (error == 0) {
 		switch (nstate) {
 		case IEEE80211_S_ASSOC:
-			uwifi_evt_bss(sc, vap);
+			/*
+			 * A monitor vap has no association state to program:
+			 * its "RUN" is the driver's receive-filter transition,
+			 * and telling the bridge BSS_CHANGED_ASSOC would make
+			 * the station path install a BSSID/ASSOC state for the
+			 * anchor port.
+			 */
+			if (vap->iv_opmode != IEEE80211_M_MONITOR)
+				uwifi_evt_bss(sc, vap);
 			break;
 		case IEEE80211_S_RUN:
 			if (uwifi_no_shpreamble)
 				vap->iv_flags &= ~IEEE80211_F_SHPREAMBLE;
-			uwifi_evt_bss(sc, vap);
+			if (vap->iv_opmode != IEEE80211_M_MONITOR)
+				uwifi_evt_bss(sc, vap);
 			if (vap->iv_opmode == IEEE80211_M_HOSTAP) {
 				/*
 				 * The access point is up: start the soft-beacon
@@ -1817,6 +1879,16 @@ uwifi_attach(void)
 	    ic->ic_channels);
 	ieee80211_ifattach(ic);
 	/*
+	 * Monitor support: attach the radiotap headers before any vap can be
+	 * created.  Without this a monitor vap's first frame hits
+	 * ieee80211_radiotap_rx() with ic_rh == NULL and net80211 KASSERTs.
+	 */
+	ieee80211_radiotap_attach(ic,
+	    &sc->sc_txtap.wt_ihdr, sizeof(sc->sc_txtap),
+	    UWIFI_TX_RADIOTAP_PRESENT,
+	    &sc->sc_rxtap.wr_ihdr, sizeof(sc->sc_rxtap),
+	    UWIFI_RX_RADIOTAP_PRESENT);
+	/*
 	 * ieee80211_ifattach installs net80211's own default channel-list
 	 * callback over whatever the driver set before it.  Keep ours so a
 	 * later re-query (the channel-list ioctl, a regdomain change) still
@@ -1867,6 +1939,7 @@ uwifi_detach(void)
 	mtx_unlock(&sc->sc_mtx);
 	taskqueue_cancel_timeout(sc->ic.ic_tq, &sc->tx_reap_task, NULL);
 	taskqueue_drain_timeout(sc->ic.ic_tq, &sc->tx_reap_task);
+	ieee80211_radiotap_detach(&sc->ic);
 	ieee80211_ifdetach(&sc->ic);
 	mtx_lock(&sc->sc_mtx);
 	while ((tx = TAILQ_FIRST(&sc->txq)) != NULL) {

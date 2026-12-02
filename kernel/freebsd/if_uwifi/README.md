@@ -101,6 +101,21 @@ boots; it is a safety net, not a success metric.
 `net.netlink.send_drops` counts netlink messages dropped because a receiver's
 socket buffer was full.
 
+## Monitor mode
+
+`ifconfig wlan0 create wlandev uwifi0 wlanmode monitor` creates a net80211
+monitor vap on the same wlandev.  The driver attaches the radiotap headers at
+attach time (net80211's monitor receive path asserts `ic_rh` when a tap is
+open) and fills the per-frame fields on the RX task; the channel comes from
+the current net80211 channel.
+
+The monitor receive semantics are not in this module: the chip's receive
+filter is the daemon's monitor state, so the kernel side is the same wlandev.
+`hw.uwifi.rx_stack` counts the MPDUs handed to net80211.  A wlan vap has two
+BPF tap points (the Ethernet one from `ether_ifattach()` and the radiotap one
+from `ieee80211_radiotap_vattach()`), so a capture tool must select the
+radiotap DLT explicitly: `tcpdump -y IEEE802_11_RADIO -i wlan0`.
+
 ## Lifecycle notes
 
 - TX events are refused until the daemon has attached and the radio has been
