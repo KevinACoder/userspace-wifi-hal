@@ -704,6 +704,47 @@ static void rtw_usb_tx_kick_off(struct rtw_dev *rtwdev)
 	queue_work(rtwusb->txwq, &rtwusb->tx_work);
 }
 
+/*
+ * Receive-boundary counters (diagnostic, read through the daemon's SIGUSR1
+ * stats line).  The tunnel bridge counts the MPDUs net80211 handed it; these
+ * count the MPDUs the chip/firmware delivered to this port, split by the
+ * management subtypes the access-point bring-up cares about.  A frame that is
+ * missing from both was never received (radio/firmware question); a frame the
+ * HAL saw but the bridge did not was dropped between the two.
+ */
+unsigned int uwifi_hal_rx_total;
+unsigned int uwifi_hal_rx_mgmt;
+unsigned int uwifi_hal_rx_auth;
+unsigned int uwifi_hal_rx_assoc;
+EXPORT_SYMBOL(uwifi_hal_rx_total);
+EXPORT_SYMBOL(uwifi_hal_rx_mgmt);
+EXPORT_SYMBOL(uwifi_hal_rx_auth);
+EXPORT_SYMBOL(uwifi_hal_rx_assoc);
+
+static void rtw_usb_rx_count(const struct sk_buff *skb)
+{
+	const u8 *f;
+
+	uwifi_hal_rx_total++;
+	if (skb->len < 24)
+		return;
+	f = skb->data;
+	if ((f[0] & 0x0c) != 0x00)	/* not a management frame */
+		return;
+	uwifi_hal_rx_mgmt++;
+	switch (f[0] & 0xf0) {
+	case 0xb0:			/* AUTH */
+		uwifi_hal_rx_auth++;
+		break;
+	case 0x00:			/* ASSOC request */
+	case 0x20:			/* REASSOC request */
+		uwifi_hal_rx_assoc++;
+		break;
+	default:
+		break;
+	}
+}
+
 static void rtw_usb_rx_handler(struct work_struct *work)
 {
 	struct rtw_usb *rtwusb = container_of(work, struct rtw_usb, rx_work);
@@ -768,6 +809,7 @@ static void rtw_usb_rx_handler(struct work_struct *work)
 							       &pkt_stat);
 				rtw_rx_stats(rtwdev, pkt_stat.vif, skb);
 				memcpy(skb->cb, &rx_status, sizeof(rx_status));
+				rtw_usb_rx_count(skb);
 				ieee80211_rx_irqsafe(rtwdev->hw, skb);
 			}
 

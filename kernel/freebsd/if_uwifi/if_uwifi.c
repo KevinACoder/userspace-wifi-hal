@@ -28,6 +28,7 @@
 #include <sys/mutex.h>
 #include <sys/queue.h>
 #include <sys/socket.h>
+#include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/taskqueue.h>
@@ -163,6 +164,22 @@ struct uwifi_softc {
 	u_int			sta_add_evt;
 	u_int			sta_remove_evt;
 	/*
+	 * Receive-side observability: which MPDUs the daemon actually handed
+	 * to net80211, by class, plus how many were addressed to this AP as a
+	 * unicast destination.  An AP that never sees a client's AUTH while
+	 * the client reports "auth timeout" is either not receiving unicast
+	 * at all (radio/RX-filter question) or receiving it and dropping it in
+	 * the bridge (kernel question); these counters separate the two.
+	 */
+	u_int			rx_mgmt_auth;
+	u_int			rx_mgmt_assoc;
+	u_int			rx_mgmt_probe;
+	u_int			rx_other;
+	u_int			rx_data;
+	u_int			rx_short;
+	u_int			rx_uni_ap;
+	u_int			rx_stack;
+	/*
 	 * How long a frame waited between net80211 handing it over and its
 	 * completion arriving back from the daemon.  One tick is 1 ms, so the
 	 * buckets answer "is the round trip a millisecond or five" - the
@@ -186,7 +203,27 @@ static struct uwifi_softc uwifi_sc;
  * bring-up to see exactly what net80211 hands the radio.
  */
 static int uwifi_debug;
+/*
+ * Diagnostic A/B knob: drop the IEs net80211 adds on its own (the 802.11d
+ * country element and the ATHEROS/HT-compatibility vendor elements) from
+ * this AP's beacons.  The Linux/mac80211 AP that the same clients associate
+ * with carries none of them, and a client that refuses to send AUTH to the
+ * FreeBSD AP's beacon is the open question (2026-12-01).  Set it after
+ * kldload and before the vap is created.  Not a product decision.
+ */
+static int uwifi_plain_beacon;
+/*
+ * Diagnostic A/B knob: stop advertising CCK short preamble (and use long
+ * preamble for our own 11b frames).  The Linux/mac80211 AP that the clients
+ * join does not advertise the bit; this AP does, so the clients put their
+ * AUTH on the air with a short preamble while their probes go out with the
+ * long one.  Set with `kenv hw.uwifi.no_shpreamble=1` before kldload.
+ */
+static int uwifi_no_shpreamble;
 SYSCTL_NODE(_hw, OID_AUTO, uwifi, CTLFLAG_RW, 0, "if_uwifi bridge");
+SYSCTL_INT(_hw_uwifi, OID_AUTO, plain_beacon, CTLFLAG_RWTUN,
+    &uwifi_plain_beacon, 0,
+    "Drop net80211 country/vendor IEs from beacons (diagnostic A/B)");
 SYSCTL_INT(_hw_uwifi, OID_AUTO, debug, CTLFLAG_RWTUN, &uwifi_debug, 0,
     "if_uwifi TX trace level (0=off)");
 SYSCTL_INT(_hw_uwifi, OID_AUTO, ntx, CTLFLAG_RD, &uwifi_sc.ntx, 0,
@@ -223,6 +260,22 @@ SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_mgmt_assoc, CTLFLAG_RD,
     &uwifi_sc.tx_mgmt_assoc, 0, "ASSOC/REASSOC request frames handed to the driver");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_mgmt_probe, CTLFLAG_RD,
     &uwifi_sc.tx_mgmt_probe, 0, "probe request frames handed to the driver");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_mgmt_auth, CTLFLAG_RD,
+    &uwifi_sc.rx_mgmt_auth, 0, "AUTH frames received from the daemon");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_mgmt_assoc, CTLFLAG_RD,
+    &uwifi_sc.rx_mgmt_assoc, 0, "ASSOC/REASSOC request frames received");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_mgmt_probe, CTLFLAG_RD,
+    &uwifi_sc.rx_mgmt_probe, 0, "probe request frames received");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_other, CTLFLAG_RD,
+    &uwifi_sc.rx_other, 0, "other received MPDUs (beacons, responses)");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_data, CTLFLAG_RD,
+    &uwifi_sc.rx_data, 0, "data frames received");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_short, CTLFLAG_RD,
+    &uwifi_sc.rx_short, 0, "received MPDUs shorter than a 3-address header");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_uni_ap, CTLFLAG_RD,
+    &uwifi_sc.rx_uni_ap, 0, "received MPDUs unicast to this AP's address");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, rx_stack, CTLFLAG_RD,
+    &uwifi_sc.rx_stack, 0, "received MPDUs handed to net80211");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_0_1ms, CTLFLAG_RD,
     &uwifi_sc.tx_age[0], 0, "TX frames completed within 1 ms");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_2_3ms, CTLFLAG_RD,
@@ -1074,6 +1127,41 @@ uwifi_rx_task(void *arg, int pending)
 		 * delivery only when the node is unknown (scan, probe, first
 		 * association).
 		 */
+		/*
+		 * Classify before delivery: the counters say whether the AUTH
+		 * reached the kernel at all, independent of what net80211 then
+		 * does with it.
+		 */
+		if (rx->m->m_len >= 24) {
+			const uint8_t *f = mtod(rx->m, const uint8_t *);
+
+			if ((f[4] & 0x01) == 0 &&
+			    IEEE80211_ADDR_EQ(f + 4, sc->ic.ic_macaddr))
+				atomic_add_int(&sc->rx_uni_ap, 1);
+			if ((f[0] & 0x0c) == 0x00) {
+				switch (f[0] & 0xf0) {
+				case 0xb0:
+					atomic_add_int(&sc->rx_mgmt_auth, 1);
+					break;
+				case 0x00:
+				case 0x20:
+					atomic_add_int(&sc->rx_mgmt_assoc, 1);
+					break;
+				case 0x40:
+					atomic_add_int(&sc->rx_mgmt_probe, 1);
+					break;
+				default:
+					atomic_add_int(&sc->rx_other, 1);
+					break;
+				}
+			} else if ((f[0] & 0x0c) == 0x08) {
+				atomic_add_int(&sc->rx_data, 1);
+			} else {
+				atomic_add_int(&sc->rx_other, 1);
+			}
+		} else {
+			atomic_add_int(&sc->rx_short, 1);
+		}
 		ni = NULL;
 		if (rx->m->m_len >= sizeof(struct ieee80211_frame_min))
 			ni = ieee80211_find_rxnode(&sc->ic,
@@ -1092,6 +1180,7 @@ uwifi_rx_task(void *arg, int pending)
 			(void)ieee80211_input_all(&sc->ic, rx->m, rx->rssi,
 			    rx->nf);
 		}
+		atomic_add_int(&sc->rx_stack, 1);
 		free(rx, M_TEMP);
 	}
 }
@@ -1231,6 +1320,12 @@ uwifi_vap_create(struct ieee80211com *ic, const char name[IFNAMSIZ], int unit,
 	 * (rtw88 RTW_MAX_MAC_ID_NUM is 32; one client is the design point).
 	 */
 	if (opmode == IEEE80211_M_HOSTAP) {
+		if (uwifi_plain_beacon) {
+			vap->iv_flags &= ~(IEEE80211_F_DOTH |
+			    IEEE80211_F_ATHEROS);
+			vap->iv_flags_ext &= ~IEEE80211_FEXT_DOTD;
+			vap->iv_flags_ht &= ~IEEE80211_FHT_HTCOMPAT;
+		}
 		TIMEOUT_TASK_INIT(ic->ic_tq, &uvp->bcn_task, 0,
 		    uwifi_beacon_task, vap);
 		vap->iv_update_beacon = uwifi_update_beacon;
@@ -1472,6 +1567,8 @@ uwifi_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 			uwifi_evt_bss(sc, vap);
 			break;
 		case IEEE80211_S_RUN:
+			if (uwifi_no_shpreamble)
+				vap->iv_flags &= ~IEEE80211_F_SHPREAMBLE;
 			uwifi_evt_bss(sc, vap);
 			if (vap->iv_opmode == IEEE80211_M_HOSTAP) {
 				/*
@@ -1695,10 +1792,22 @@ uwifi_attach(void)
 	ic->ic_softc = sc;
 	ic->ic_phytype = IEEE80211_T_OFDM;
 	ic->ic_opmode = IEEE80211_M_STA;
+	{
+		char *env;
+
+		env = kern_getenv("hw.uwifi.no_shpreamble");
+		if (env != NULL) {
+			if (env[0] == '1')
+				uwifi_no_shpreamble = 1;
+			freeenv(env);
+		}
+	}
 	ic->ic_caps = IEEE80211_C_STA | IEEE80211_C_MONITOR |
 	    IEEE80211_C_HOSTAP |
 	    IEEE80211_C_WPA | IEEE80211_C_WME | IEEE80211_C_SHPREAMBLE |
 	    IEEE80211_C_SHSLOT | IEEE80211_C_TXPMGT;
+	if (uwifi_no_shpreamble)
+		ic->ic_caps &= ~IEEE80211_C_SHPREAMBLE;
 	ic->ic_htcaps = IEEE80211_HTCAP_SHORTGI20 |
 	    IEEE80211_HTCAP_MAXAMSDU_3839 | IEEE80211_HTC_HT;
 	ic->ic_txstream = 1;

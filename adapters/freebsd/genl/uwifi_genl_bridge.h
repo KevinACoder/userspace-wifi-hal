@@ -26,6 +26,14 @@ struct uwifi_bridge_stats {
 	uint64_t	txdone;
 	uint64_t	txdone_miss;
 	uint64_t	rx_ev;
+	uint64_t	rx_mgmt_auth;
+	uint64_t	rx_mgmt_assoc;
+	uint64_t	rx_mgmt_probe;
+	uint64_t	rx_mgmt_other;
+	uint64_t	rx_data;
+	uint64_t	rx_short;
+	uint64_t	rx_uni_ap;
+	uint64_t	rx_uni_mgmt;
 	uint64_t	scan_start;
 	uint64_t	scan_end;
 	uint64_t	set_channel;

@@ -213,9 +213,54 @@ bridge_rx(struct ieee80211_hw *hw, struct ieee80211_rx_status *rs,
 	if (g_bridge.genl == NULL || rs == NULL || skb == NULL)
 		return;
 	stat_inc(&g_bridge.stats.rx_ev);
+	/*
+	 * Per-class receive counters: the AP-side station table shows whether a
+	 * client got through, but not whether its AUTH/ASSOC frames arrived at
+	 * all.  The software monitor on the Pi drops frames, so the daemon is
+	 * the authoritative receiver for these.
+	 */
+	if (skb->len >= 24 && g_bridge.vif != NULL &&
+	    (skb->data[4] & 0x01) == 0 &&
+	    memcmp(skb->data + 4, g_bridge.vif->addr, 6) == 0) {
+		stat_inc(&g_bridge.stats.rx_uni_ap);
+		if ((skb->data[0] & 0x0c) == 0x00)
+			stat_inc(&g_bridge.stats.rx_uni_mgmt);
+	}
+	if (skb->len >= 24) {
+		uint8_t fc0 = skb->data[0];
+
+		switch (fc0 & 0x0c) {
+		case 0x00:			/* management */
+			switch (fc0 & 0xf0) {
+			case 0xb0:
+				stat_inc(&g_bridge.stats.rx_mgmt_auth);
+				break;
+			case 0x00:
+			case 0x20:
+				stat_inc(&g_bridge.stats.rx_mgmt_assoc);
+				break;
+			case 0x40:
+				stat_inc(&g_bridge.stats.rx_mgmt_probe);
+				break;
+			default:
+				stat_inc(&g_bridge.stats.rx_mgmt_other);
+				break;
+			}
+			break;
+		case 0x08:			/* data */
+			stat_inc(&g_bridge.stats.rx_data);
+			break;
+		default:
+			stat_inc(&g_bridge.stats.rx_mgmt_other);
+			break;
+		}
+	} else {
+		stat_inc(&g_bridge.stats.rx_short);
+	}
 	if (g_bridge.debug)
-		fprintf(stderr, "bridge: RX len=%u freq=%u signal=%d\n",
-		    skb->len, rs->freq, rs->signal);
+		fprintf(stderr, "bridge: RX len=%u fc0=0x%02x freq=%u signal=%d\n",
+		    skb->len, skb->len >= 1 ? skb->data[0] : 0,
+		    rs->freq, rs->signal);
 	uwifi_genl_rx(g_bridge.genl, skb->data, skb->len, (int8_t)rs->signal,
 	    rs->freq);
 }
@@ -659,6 +704,16 @@ uwifi_genl_bridge_poll(int timeout_ms)
 	return (0);
 }
 
+/*
+ * The HAL's receive-boundary counters (drivers/rtw88/usb.c).  Printing them
+ * next to the bridge counters separates "the chip never delivered the frame"
+ * from "the bridge dropped it", which the bridge counters alone cannot.
+ */
+extern unsigned int uwifi_hal_rx_total;
+extern unsigned int uwifi_hal_rx_mgmt;
+extern unsigned int uwifi_hal_rx_auth;
+extern unsigned int uwifi_hal_rx_assoc;
+
 void
 uwifi_genl_bridge_dump_stats(void)
 {
@@ -674,11 +729,14 @@ uwifi_genl_bridge_dump_stats(void)
 	    "rcvbuf=%d tx_ev=%llu auth=%llu assoc=%llu probe=%llu data=%llu "
 	    "other_mgmt=%llu tx_bad=%llu tx_alloc_fail=%llu "
 	    "drain_budget_hit=%llu tx_to_driver=%llu txdone=%llu "
-	    "txdone_miss=%llu rx_ev=%llu "
+	    "txdone_miss=%llu rx_ev=%llu rx_auth=%llu rx_assoc=%llu "
+	    "rx_probe=%llu rx_mgmt_other=%llu rx_data=%llu rx_short=%llu "
+	    "rx_uni_ap=%llu rx_uni_mgmt=%llu "
 	    "scan_start=%llu scan_end=%llu set_channel=%llu "
 	    "set_chan_bad=%llu vif_add=%llu "
 	    "start=%llu bss=%llu sta_add=%llu sta_remove=%llu "
-	    "sta_table_full=%llu sta_remove_miss=%llu\n",
+	    "sta_table_full=%llu sta_remove_miss=%llu "
+	    "hal_rx=%u hal_mgmt=%u hal_auth=%u hal_assoc=%u\n",
 	    (unsigned long long)cs.ev_recv,
 	    (unsigned long long)cs.parse_err,
 	    (unsigned long long)cs.recv_err,
@@ -691,9 +749,14 @@ uwifi_genl_bridge_dump_stats(void)
 	    SL(tx_other_mgmt), SL(tx_bad), SL(tx_alloc_fail),
 	    SL(drain_budget_hit), SL(tx_to_driver), SL(txdone),
 	    SL(txdone_miss),
-	    SL(rx_ev), SL(scan_start), SL(scan_end), SL(set_channel),
+	    SL(rx_ev), SL(rx_mgmt_auth), SL(rx_mgmt_assoc), SL(rx_mgmt_probe),
+	    SL(rx_mgmt_other), SL(rx_data), SL(rx_short),
+	    SL(rx_uni_ap), SL(rx_uni_mgmt),
+	    SL(scan_start), SL(scan_end), SL(set_channel),
 	    SL(set_chan_bad), SL(vif_add), SL(start), SL(bss), SL(sta_add),
-	    SL(sta_remove), SL(sta_table_full), SL(sta_remove_miss));
+	    SL(sta_remove), SL(sta_table_full), SL(sta_remove_miss),
+	    uwifi_hal_rx_total, uwifi_hal_rx_mgmt, uwifi_hal_rx_auth,
+	    uwifi_hal_rx_assoc);
 #undef	SL
 }
 
