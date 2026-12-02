@@ -72,6 +72,11 @@ struct uwifi_hwsim {
 	bool started;
 	bool ap_vif;
 	bool peer_sta;
+	/* Monitor role: the chip's receive filter is open to all addresses and
+	 * the radio is pinned to mon_freq.  The substitute vif stays the station
+	 * port (a monitor is a receive state, not a port type). */
+	bool monitor;
+	uint32_t mon_freq;
 
 	pthread_mutex_t lock;
 	struct tx_pending pending[TX_PENDING_MAX];
@@ -650,10 +655,36 @@ int
 uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
     const uint8_t mac[6])
 {
+	bool monitor;
+	uint32_t mon_freq = 0;
 	int r;
 
 	if (m == NULL || hw == NULL)
 		return -EINVAL;
+	/*
+	 * Monitor role (UWIFI_HWSIM_MONITOR=1 + UWIFI_HWSIM_FREQ=<MHz>): the
+	 * kernel's mac80211 owns the monitor interface, the radiotap header and
+	 * the frame delivery.  This side only has to open the chip's receive
+	 * filter to all addresses and pin the radio to one channel.  The
+	 * substitute vif stays the station port: a monitor is a receive state,
+	 * not a port type, and the imported driver has no monitor port.
+	 */
+	monitor = getenv("UWIFI_HWSIM_MONITOR") != NULL;
+	if (monitor) {
+		const char *fs = getenv("UWIFI_HWSIM_FREQ");
+
+		if (fs == NULL || fs[0] == '\0') {
+			fprintf(stderr, "hwsim: monitor mode needs "
+			    "UWIFI_HWSIM_FREQ (MHz)\n");
+			return -EINVAL;
+		}
+		mon_freq = (uint32_t)strtoul(fs, NULL, 0);
+		if (freq_to_chan(mon_freq) == 0) {
+			fprintf(stderr, "hwsim: monitor frequency %u is not "
+			    "a known channel\n", mon_freq);
+			return -EINVAL;
+		}
+	}
 	m->hw = hw;
 	memcpy(m->mac, mac, 6);
 	if (m->vif == NULL) {
@@ -665,12 +696,13 @@ uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
 		 * differ from the station port), so the test harness selects it
 		 * with UWIFI_HWSIM_AP_VIF=1 before the radio is created.  The
 		 * station role stays the default: that is the interface the
-		 * earlier radio gate was proven with.
+		 * earlier radio gate was proven with, and it is also the port
+		 * the monitor role uses (monitor wins over AP if both are set).
 		 */
 		u8 vif_type = NL80211_IFTYPE_STATION;
 		const char *peer;
 
-		if (getenv("UWIFI_HWSIM_AP_VIF") != NULL)
+		if (!monitor && getenv("UWIFI_HWSIM_AP_VIF") != NULL)
 			vif_type = NL80211_IFTYPE_AP;
 		m->vif = lkpi80211_drv_vif_add(hw, vif_type, m->mac);
 		if (m->vif == NULL)
@@ -689,6 +721,27 @@ uwifi_hwsim_start(struct uwifi_hwsim *m, struct ieee80211_hw *hw,
 		if (m->ap_vif)
 			fprintf(stderr, "hwsim: AP vif, peer station synthesis %s\n",
 			    m->peer_sta ? "on" : "off");
+	}
+	if (monitor) {
+		/*
+		 * Apply the channel and the receive filter only now: the
+		 * driver's start path rewrote the receive control register, and
+		 * the port the filter sits on has just been created.
+		 */
+		if (medium_tune(m, mon_freq) != 0) {
+			fprintf(stderr, "hwsim: cannot tune the monitor radio "
+			    "to %u MHz\n", mon_freq);
+			return -EIO;
+		}
+		if (lkpi80211_drv_set_monitor(hw, true) != 0) {
+			fprintf(stderr, "hwsim: the driver refused the monitor "
+			    "receive filter\n");
+			return -EIO;
+		}
+		m->monitor = true;
+		m->mon_freq = mon_freq;
+		fprintf(stderr, "hwsim: monitor freq=%u chan=%u\n",
+		    mon_freq, freq_to_chan(mon_freq));
 	}
 	if ((r = medium_new_radio(m)) != 0)
 		return r;
@@ -731,7 +784,8 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	uint64_t small_qos_null, small_other;
 	uint64_t gap_n, gap_bucket[8];
 	size_t pend_cur, pend_max, peers;
-	bool peer_sta;
+	bool peer_sta, monitor;
+	uint32_t mon_freq;
 	unsigned int i;
 
 	if (m == NULL || out == NULL)
@@ -768,6 +822,8 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	pend_max = m->pend_max;
 	peers = m->n_peers;
 	peer_sta = m->peer_sta;
+	monitor = m->monitor;
+	mon_freq = m->mon_freq;
 	pthread_mutex_unlock(&m->lock);
 
 	lkpi80211_completion_counters(&scan, &done);
@@ -798,7 +854,8 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	    " lkpi_done=%u lkpi_scan=%u inflight=%u unacked=%u purges=%u"
 	    " rx_in=%u rx_refused=%u rx_drops=%u rx_frames=%u rx_qlen=%u"
 	    " pool_used=%u pool_high=%u heap=%u/%u fail_hdr=%u fail_small=%u"
-	    " fail_large=%u alloc_fail=%u double_free=%u\n",
+	    " fail_large=%u alloc_fail=%u double_free=%u"
+	    " mon=%d mon_freq=%u\n",
 	    tx_total, tx_mgmt, tx_data, tx_beacon, tx_ctrl, tx_short,
 	    tx_noack, data_bytes, data_lt256, data_lt600, data_lt1200,
 	    data_ge1200, small_uc, small_mc, small_data, small_null,
@@ -812,7 +869,8 @@ uwifi_hwsim_stats(struct uwifi_hwsim *m, FILE *out)
 	    rx_in, rx_refused, rx_drops, rx_frames, rx_qlen,
 	    pool.skb_used, pool.skb_high, pool.heap_hdr_live, pool.heap_hdr_cap,
 	    pool.fail_hdr, pool.fail_small, pool.fail_large,
-	    pool.alloc_fail, pool.double_free);
+	    pool.alloc_fail, pool.double_free,
+	    monitor ? 1 : 0, mon_freq);
 	fflush(out);
 
 	/*

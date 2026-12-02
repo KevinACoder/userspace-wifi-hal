@@ -31,6 +31,31 @@ Two fixes that made it work:
 The medium is development-only (GPL-2.0) and is excluded from every product
 build.
 
+## Monitor mode
+
+The kernel's mac80211 owns the monitor interface, the radiotap header and the
+frame delivery on this path.  The medium only has to open the chip's receive
+filter to all addresses and pin the radio to one channel:
+
+```sh
+UWIFI_HWSIM_MONITOR=1 UWIFI_HWSIM_FREQ=2432 UWIFI_CORE_CENSUS=1 \
+    ./uwifi-hwsim --fw-dir /path/to/firmware --name uwifi-mon
+# after "HAL ready":
+ip link set wlanX down
+iw dev wlanX interface add mon0 type monitor
+ip link set mon0 up
+tcpdump -i mon0 -y IEEE802_11_RADIO -s 0 -c 400 -w /tmp/mon.pcap
+```
+
+`UWIFI_HWSIM_FREQ` is the channel centre in MHz (2412-2484, 5000-5925); the
+monitor role overrides `UWIFI_HWSIM_AP_VIF` and always uses the station port,
+because a monitor is a receive state, not a port type.  The SIGUSR1 stats line
+carries `mon=1 mon_freq=<MHz>`.  `UWIFI_CORE_CENSUS=1` adds the HAL's register
+census lines (`hal-census: ... rcr=... flt0=...`), which is the readable
+evidence that the receive control register's accept-all-addresses bit is set.
+Control frames shorter than a three-address header and frames with a failed FCS
+are not part of this path.
+
 ## Diagnostic counters (SIGUSR1)
 
 `kill -USR1 <pid>` makes the medium loop print one line to stderr:

@@ -293,6 +293,12 @@ run_hwsim(const char *fw_dir, const char *name)
 		    "tx_batch_us=%d tx_agg_max=%d\n", rtw_debug_verbose ? 1 : 0,
 		    rtw_tx_rate_log, lkpi_txlat_enabled() ? 1 : 0,
 		    rtw_usb_tx_batch_us, rtw_usb_tx_agg_max);
+		/* The monitor role is selected by these two; print them so the
+		 * boot's evidence names the exact launch configuration. */
+		fprintf(stderr, "hwsim: monitor=%d freq=%s\n",
+		    getenv("UWIFI_HWSIM_MONITOR") != NULL ? 1 : 0,
+		    getenv("UWIFI_HWSIM_FREQ") != NULL ?
+		    getenv("UWIFI_HWSIM_FREQ") : "-");
 	}
 	for (i = 0; i < 100; i++) {
 		if (hw->wiphy != NULL &&
