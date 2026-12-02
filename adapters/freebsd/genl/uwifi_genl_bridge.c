@@ -95,6 +95,15 @@ struct uwifi_bridge {
 	 * on the report path there).
 	 */
 	int			tx_status_data;
+	/*
+	 * Monitor role (UWIFI_VIF_MONITOR from the kernel): a receive-filter
+	 * state on the station anchor vif, not a driver interface.  mon_freq is
+	 * the channel the kernel asked for, mon_enabled latches the HAL filter
+	 * so a repeated START/channel event does not replay it needlessly.
+	 */
+	int			monitor;
+	int			mon_enabled;
+	uint32_t		mon_freq;
 };
 
 static struct uwifi_bridge g_bridge;
@@ -213,6 +222,8 @@ bridge_rx(struct ieee80211_hw *hw, struct ieee80211_rx_status *rs,
 	if (g_bridge.genl == NULL || rs == NULL || skb == NULL)
 		return;
 	stat_inc(&g_bridge.stats.rx_ev);
+	if (g_bridge.monitor)
+		stat_inc(&g_bridge.stats.mon_rx);
 	/*
 	 * Per-class receive counters: the AP-side station table shows whether a
 	 * client got through, but not whether its AUTH/ASSOC frames arrived at
@@ -448,6 +459,14 @@ bridge_bss(struct uwifi_genl_event *ev)
 	struct ieee80211_bss_conf *bss;
 	uint64_t changed = 0;
 
+	/*
+	 * A monitor vap has no BSS to program: its transition is the receive
+	 * filter in bridge_monitor_apply().  The kernel suppresses its own BSS
+	 * events for monitor vaps; this guard covers the anchor vif the bridge
+	 * created for the driver.
+	 */
+	if (g_bridge.monitor)
+		return;
 	if (vif == NULL)
 		return;
 	bss = &vif->bss_conf;
@@ -501,6 +520,49 @@ bridge_freq_band_chan(uint32_t freq, uint8_t *hw_value, uint8_t *band)
 	return (-1);
 }
 
+/*
+ * The monitor receive state.  The kernel's net80211 monitor vap is what the
+ * capture tool attaches to and what copies the radiotap header; the driver
+ * only has to pin the radio and open the chip's receive filter to addresses
+ * other than this station's.  Both steps must follow ops->start (the driver's
+ * start path rewrites the receive control register); the bridge re-applies
+ * them after every start, so a stop/start cycle cannot silently drop the
+ * filter.
+ */
+static void
+bridge_monitor_apply(void)
+{
+	uint8_t ch = 0;
+	uint8_t band = NL80211_BAND_2GHZ;
+
+	if (g_bridge.vif == NULL || !g_bridge.started)
+		return;
+	if (g_bridge.mon_freq != 0 &&
+	    bridge_freq_band_chan(g_bridge.mon_freq, &ch, &band) == 0)
+		lkpi80211_drv_config_channel(g_bridge.hw, g_bridge.mon_freq,
+		    ch, band, NL80211_CHAN_WIDTH_20, g_bridge.mon_freq);
+	if (g_bridge.mon_enabled)
+		return;
+	if (lkpi80211_drv_set_monitor(g_bridge.hw, true) != 0) {
+		fprintf(stderr, "bridge: monitor receive filter failed\n");
+		return;
+	}
+	g_bridge.mon_enabled = 1;
+	stat_inc(&g_bridge.stats.mon_on);
+	fprintf(stderr, "bridge: monitor on freq=%u\n", g_bridge.mon_freq);
+}
+
+static void
+bridge_monitor_off(void)
+{
+	if (!g_bridge.mon_enabled)
+		return;
+	g_bridge.mon_enabled = 0;
+	(void)lkpi80211_drv_set_monitor(g_bridge.hw, false);
+	stat_inc(&g_bridge.stats.mon_off);
+	fprintf(stderr, "bridge: monitor off\n");
+}
+
 static int
 bridge_handle(struct uwifi_genl_event *ev)
 {
@@ -524,6 +586,12 @@ bridge_handle(struct uwifi_genl_event *ev)
 			stat_inc(&g_bridge.stats.set_chan_bad);
 			break;
 		}
+		if (g_bridge.monitor) {
+			/* bridge_monitor_apply() programs the channel itself */
+			g_bridge.mon_freq = ev->freq;
+			bridge_monitor_apply();
+			break;
+		}
 		lkpi80211_drv_config_channel(g_bridge.hw, ev->freq, ch, band,
 		    NL80211_CHAN_WIDTH_20, ev->freq);
 		break;
@@ -537,11 +605,41 @@ bridge_handle(struct uwifi_genl_event *ev)
 		if (g_bridge.debug)
 			fprintf(stderr, "bridge: VIF_ADD type=%u\n",
 			    ev->vif_type);
+		if (ev->vif_type == UWIFI_VIF_MONITOR) {
+			/*
+			 * A monitor is a receive state, not a driver interface:
+			 * the imported driver has no monitor vif type and must
+			 * not be taught one.  The station anchor is the port the
+			 * receive filter sits on; the kernel's net80211 monitor
+			 * vap is the one that copies the radiotap header and
+			 * hands frames to the capture tool.
+			 */
+			g_bridge.monitor = 1;
+			if (g_bridge.vif == NULL) {
+				g_bridge.vif_type = NL80211_IFTYPE_STATION;
+				g_bridge.vif = lkpi80211_drv_vif_add(g_bridge.hw,
+				    g_bridge.vif_type, ev->mac);
+			}
+			if (g_bridge.vif == NULL) {
+				fprintf(stderr,
+				    "bridge: monitor anchor vif failed\n");
+				break;
+			}
+			if (g_bridge.started)
+				bridge_monitor_apply();
+			break;
+		}
 		g_bridge.vif_type = map_iftype(ev->vif_type);
 		g_bridge.vif = lkpi80211_drv_vif_add(g_bridge.hw,
 		    g_bridge.vif_type, ev->mac);
 		break;
 	case UWIFI_EVT_VIF_REMOVE:
+		if (g_bridge.monitor) {
+			if (g_bridge.started)
+				bridge_monitor_off();
+			g_bridge.monitor = 0;
+			g_bridge.mon_freq = 0;
+		}
 		if (g_bridge.vif != NULL) {
 			lkpi80211_drv_vif_remove(g_bridge.hw, g_bridge.vif);
 			g_bridge.vif = NULL;
@@ -552,12 +650,24 @@ bridge_handle(struct uwifi_genl_event *ev)
 		if (g_bridge.debug)
 			fprintf(stderr, "bridge: START\n");
 		if (!g_bridge.started) {
-			if (lkpi80211_drv_start(g_bridge.hw) == 0)
+			if (lkpi80211_drv_start(g_bridge.hw) == 0) {
 				g_bridge.started = 1;
+				if (g_bridge.monitor)
+					bridge_monitor_apply();
+			}
 		}
 		break;
 	case UWIFI_EVT_STOP:
 		if (g_bridge.started) {
+			/*
+			 * The chip is about to be powered down; the filter
+			 * state in the chip does not survive it and the next
+			 * START replays it, so only the latch is cleared here.
+			 */
+			if (g_bridge.mon_enabled) {
+				g_bridge.mon_enabled = 0;
+				stat_inc(&g_bridge.stats.mon_off);
+			}
 			lkpi80211_drv_stop(g_bridge.hw, false);
 			g_bridge.started = 0;
 		}
@@ -731,7 +841,8 @@ uwifi_genl_bridge_dump_stats(void)
 	    "drain_budget_hit=%llu tx_to_driver=%llu txdone=%llu "
 	    "txdone_miss=%llu rx_ev=%llu rx_auth=%llu rx_assoc=%llu "
 	    "rx_probe=%llu rx_mgmt_other=%llu rx_data=%llu rx_short=%llu "
-	    "rx_uni_ap=%llu rx_uni_mgmt=%llu "
+	    "rx_uni_ap=%llu rx_uni_mgmt=%llu mon_rx=%llu "
+	    "mon_on=%llu mon_off=%llu "
 	    "scan_start=%llu scan_end=%llu set_channel=%llu "
 	    "set_chan_bad=%llu vif_add=%llu "
 	    "start=%llu bss=%llu sta_add=%llu sta_remove=%llu "
@@ -751,7 +862,8 @@ uwifi_genl_bridge_dump_stats(void)
 	    SL(txdone_miss),
 	    SL(rx_ev), SL(rx_mgmt_auth), SL(rx_mgmt_assoc), SL(rx_mgmt_probe),
 	    SL(rx_mgmt_other), SL(rx_data), SL(rx_short),
-	    SL(rx_uni_ap), SL(rx_uni_mgmt),
+	    SL(rx_uni_ap), SL(rx_uni_mgmt), SL(mon_rx),
+	    SL(mon_on), SL(mon_off),
 	    SL(scan_start), SL(scan_end), SL(set_channel),
 	    SL(set_chan_bad), SL(vif_add), SL(start), SL(bss), SL(sta_add),
 	    SL(sta_remove), SL(sta_table_full), SL(sta_remove_miss),

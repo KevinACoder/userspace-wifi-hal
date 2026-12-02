@@ -34,6 +34,9 @@ struct uwifi_bridge_stats {
 	uint64_t	rx_short;
 	uint64_t	rx_uni_ap;
 	uint64_t	rx_uni_mgmt;
+	uint64_t	mon_rx;
+	uint64_t	mon_on;
+	uint64_t	mon_off;
 	uint64_t	scan_start;
 	uint64_t	scan_end;
 	uint64_t	set_channel;
