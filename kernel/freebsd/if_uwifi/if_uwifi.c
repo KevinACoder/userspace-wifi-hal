@@ -2616,9 +2616,13 @@ uwifi_attach(void)
 	 * (2026-12-02 17:05, module 284651b3) brought the AP's data path down -
 	 * ping 0/20, board-shell unresponsive for 2x120 s, iperf invalid - while
 	 * the platform started marking frames (`ampdu_tx=21`).  The failure mode
-	 * is not diagnosed (candidate: a frame marked for aggregation while the
-	 * peer has no matching block-ack agreement, e.g. a stale session across
-	 * re-association).  Until it is, the capability stays undeclared here; the
+	 * is not diagnosed yet: with the bit declared the access point associates
+	 * and completes WPA2, then loses every unicast data frame (measured: the
+	 * air shows the AP's frames ACKed by the peer's radio while ping stays
+	 * 0/20, and the peer never sends a BlockAck, so the aggregated transmit
+	 * path is what fails).  A-MPDU TX is not required for the throughput gate -
+	 * a fixed MCS single MPDU already carries far more than 10 Mbit/s - so the
+	 * bit stays undeclared until the aggregation path is understood.  The
 	 * measurement record lives outside this source tree.
 	 */
 	ic->ic_htcaps = IEEE80211_HTCAP_SHORTGI20 |
