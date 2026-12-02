@@ -96,6 +96,12 @@ struct uwifi_bridge {
 	 */
 	int			tx_status_data;
 	/*
+	 * Whether management frames ask for a per-frame TX status report.
+	 * Default 1 (the AP round's behaviour); UWIFI_TX_STATUS_MGMT=0 removes
+	 * the beacon/mgmt C2H request for the throughput A/B of that path.
+	 */
+	int			tx_status_mgmt;
+	/*
 	 * Monitor role (UWIFI_VIF_MONITOR from the kernel): a receive-filter
 	 * state on the station anchor vif, not a driver interface.  mon_freq is
 	 * the channel the kernel asked for, mon_enabled latches the HAL filter
@@ -425,7 +431,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 	info->control.rates[0].idx = rate_idx_from_dot11(ev->rate);
 	info->control.rates[0].count = 1;
 	if (g_bridge.tx_status_data ||
-	    (ev->flags & UWIFI_TX_F_MGMT) != 0)
+	    ((ev->flags & UWIFI_TX_F_MGMT) != 0 && g_bridge.tx_status_mgmt))
 		info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
 	uwifi_bridge_cb(skb)->cookie = ev->cookie;
 	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
@@ -765,12 +771,18 @@ uwifi_genl_bridge_register(void)
 	 * UWIFI_TX_STATUS_DATA=1 restores the per-frame request for data.
 	 */
 	g_bridge.tx_status_data = 0;
+	g_bridge.tx_status_mgmt = 1;
 	{
 		const char *v = getenv("UWIFI_TX_STATUS_DATA");
+		const char *m = getenv("UWIFI_TX_STATUS_MGMT");
 
 		if (v != NULL && v[0] == '1')
 			g_bridge.tx_status_data = 1;
+		if (m != NULL && m[0] == '0')
+			g_bridge.tx_status_mgmt = 0;
 	}
+	fprintf(stderr, "bridge: tx_status_data=%d tx_status_mgmt=%d\n",
+	    g_bridge.tx_status_data, g_bridge.tx_status_mgmt);
 	lkpi80211_bridge_register(&uwifi_bridge_ops, NULL);
 	return (0);
 }

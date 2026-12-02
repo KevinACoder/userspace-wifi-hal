@@ -406,11 +406,23 @@ out:
 	pkt_info->stbc = stbc;
 	pkt_info->ldpc = ldpc;
 
+	if (rtw_debug_ra_legacy)
+		rate = DESC_RATE54M;
 	fix_rate = dm_info->fix_rate;
 	if (fix_rate < DESC_RATE_MAX) {
 		pkt_info->rate = fix_rate;
 		pkt_info->dis_rate_fallback = true;
 		pkt_info->use_rate = true;
+	}
+	if (rtw_debug_verbose) {
+		if (pkt_info->rate < 32)
+			rtw_debug_data_rate[pkt_info->rate]++;
+		if (pkt_info->rate_id < 16)
+			rtw_debug_data_rateid[pkt_info->rate_id]++;
+		if (pkt_info->mac_id < 64)
+			rtw_debug_data_macid[pkt_info->mac_id]++;
+		if (sta == NULL)
+			rtw_debug_data_nosta++;
 	}
 }
 

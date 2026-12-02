@@ -60,6 +60,20 @@ struct rtw_debugfs;
  */
 extern bool rtw_debug_verbose;
 extern int rtw_tx_rate_log;
+/* Diagnostic A/B (UWIFI_RA_LEGACY=1): program the peer's firmware RA table
+ * with the legacy rate set only, so the firmware's own rate adaptation picks
+ * a CCK/OFDM rate instead of an HT MCS.  Off by default. */
+extern int rtw_debug_ra_legacy;
+/* Diagnostic A/B (UWIFI_NO_SGI=1): program the peer's RA info with SGI off,
+ * to test whether the AP's short-GI HT transmissions are what the client
+ * fails to acknowledge.  Off by default. */
+extern int rtw_debug_no_sgi;
+/* Diagnostic (UWIFI_HAL_VERBOSE): distribution of the data-frame transmit
+ * descriptor fields over the whole run, printed by the SIGUSR1 stats dump. */
+extern u32 rtw_debug_data_nosta;
+extern u32 rtw_debug_data_rate[32];
+extern u32 rtw_debug_data_rateid[16];
+extern u32 rtw_debug_data_macid[64];
 /* Port transport tuning (UWIFI_USB_TX_BATCH, microseconds): coalescing window
  * before a transmit URB is built so one transfer can carry several frames.
  * 0 (default) keeps the upstream immediate one-frame behaviour. */

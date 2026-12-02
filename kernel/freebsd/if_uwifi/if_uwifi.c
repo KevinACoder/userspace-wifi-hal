@@ -147,7 +147,10 @@ struct uwifi_txdone {
 	STAILQ_ENTRY(uwifi_txdone) next;
 };
 
-/* hw.uwifi.tx_age_*: 0-1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-127, 128+ ms */
+/* hw.uwifi.tx_age_*: 0-1, 2-3, 4-7, 8-15, 16-31, 32-63, 64-127, 128+ ms;
+ * the open-ended tail is also split into 128-511 ms and >=512 ms
+ * (hw.uwifi.tx_age_128_511ms / tx_age_512ms_up) so a queueing wall shows
+ * its scale instead of hiding behind one bucket. */
 #define	UWIFI_TX_AGE_BUCKETS	8
 
 struct uwifi_softc {
@@ -226,6 +229,8 @@ struct uwifi_softc {
 	 * reader differences two snapshots.
 	 */
 	u_int			tx_age[UWIFI_TX_AGE_BUCKETS];
+	u_int			tx_age_128_511;
+	u_int			tx_age_512_up;
 	int			detaching;
 	STAILQ_HEAD(, uwifi_rx)	rxq;
 	struct task		rx_task;
@@ -331,6 +336,12 @@ SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_64_127ms, CTLFLAG_RD,
     &uwifi_sc.tx_age[6], 0, "TX frames completed within 64-127 ms");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_128ms_up, CTLFLAG_RD,
     &uwifi_sc.tx_age[7], 0, "TX frames completed after 128 ms or more");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_128_511ms, CTLFLAG_RD,
+    &uwifi_sc.tx_age_128_511, 0,
+    "TX frames completed 128-511 ms after hand-off");
+SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_age_512ms_up, CTLFLAG_RD,
+    &uwifi_sc.tx_age_512_up, 0,
+    "TX frames completed 512 ms or more after hand-off");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_data, CTLFLAG_RD, &uwifi_sc.tx_data, 0,
     "data frames handed to the driver");
 SYSCTL_UINT(_hw_uwifi, OID_AUTO, tx_evt_fail, CTLFLAG_RD,
@@ -1039,8 +1050,13 @@ uwifi_tx_complete(struct uwifi_softc *sc, uint64_t cookie, int acked, int rc)
 			b = 5;
 		else if (age <= 127)
 			b = 6;
-		else
+		else {
 			b = 7;
+			if (age <= 511)
+				atomic_add_int(&sc->tx_age_128_511, 1);
+			else
+				atomic_add_int(&sc->tx_age_512_up, 1);
+		}
 		atomic_add_int(&sc->tx_age[b], 1);
 	}
 	(void)acked;

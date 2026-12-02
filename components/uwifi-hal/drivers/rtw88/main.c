@@ -35,6 +35,8 @@ bool rtw_debug_verbose;
  * what separates "the AP sends at the fallback rate" from "the rate is
  * right and something else is the limit". */
 int rtw_tx_rate_log;
+int rtw_debug_ra_legacy;
+int rtw_debug_no_sgi;
 
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate)
 {
@@ -44,6 +46,10 @@ void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate)
 u32 rtw_debug_rate_hist[RTW_DEBUG_RATE_SLOTS];
 u32 rtw_debug_tx_ok;
 u32 rtw_debug_tx_fail;
+u32 rtw_debug_data_nosta;
+u32 rtw_debug_data_rate[32];
+u32 rtw_debug_data_rateid[16];
+u32 rtw_debug_data_macid[64];
 
 /* Called from the daemon's stats dump (SIGUSR1) while a test is running. */
 void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
@@ -62,6 +68,22 @@ void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
 	memset(rtw_debug_rate_hist, 0, sizeof(rtw_debug_rate_hist));
 	rtw_debug_tx_ok = 0;
 	rtw_debug_tx_fail = 0;
+	rtw_info(rtwdev, "txdata nosta=%u\n", rtw_debug_data_nosta);
+	for (i = 0; i < 32; i++) {
+		if (rtw_debug_data_rate[i] != 0)
+			rtw_info(rtwdev, "txdata_rate[%d]=%u\n", i,
+				 rtw_debug_data_rate[i]);
+		if (i < 16 && rtw_debug_data_rateid[i] != 0)
+			rtw_info(rtwdev, "txdata_rateid[%d]=%u\n", i,
+				 rtw_debug_data_rateid[i]);
+		if (rtw_debug_data_macid[i] != 0)
+			rtw_info(rtwdev, "txdata_macid[%d]=%u\n", i,
+				 rtw_debug_data_macid[i]);
+	}
+	memset(rtw_debug_data_rate, 0, sizeof(rtw_debug_data_rate));
+	memset(rtw_debug_data_rateid, 0, sizeof(rtw_debug_data_rateid));
+	memset(rtw_debug_data_macid, 0, sizeof(rtw_debug_data_macid));
+	rtw_debug_data_nosta = 0;
 }
 EXPORT_SYMBOL(rtw_debug_mask);
 /* EDCCA is enabled during normal behavior. For debugging purpose in
@@ -1350,11 +1372,23 @@ void rtw_update_sta_info(struct rtw_dev *rtwdev, struct rtw_sta_info *si,
 	    sta->deflink.ht_cap.ht_supported)
 		tx_num = efuse->hw_cap.nss;
 
+	if (rtw_debug_no_sgi)
+		is_support_sgi = false;
 	rate_id = get_rate_id(wireless_set, bw_mode, tx_num);
 
 	ra_mask &= rtw_rate_mask_rssi(si, wireless_set);
 	ra_mask = rtw_rate_mask_recover(ra_mask, ra_mask_bak);
 	ra_mask = rtw_rate_mask_cfg(rtwdev, si, ra_mask, is_vht_enable);
+	if (rtw_debug_ra_legacy) {
+		/* Diagnostic only: hand the firmware a legacy-only RA table and a
+		 * matching rate table id, so its own adaptation cannot pick an HT
+		 * MCS.  Used to separate "the HT TX attempts are not ACKed" from
+		 * "the firmware never leaves the legacy fallback". */
+		ra_mask = (u64)sta->deflink.supp_rates[NL80211_BAND_2GHZ];
+		if (ra_mask == 0)
+			ra_mask = RA_MASK_CCK_RATES | RA_MASK_OFDM_RATES;
+		rate_id = RTW_RATEID_BG;
+	}
 
 	si->bw_mode = bw_mode;
 	si->stbc_en = stbc_en;

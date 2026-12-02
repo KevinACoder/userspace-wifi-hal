@@ -144,8 +144,26 @@ uwifi_daemon_run(const char *fw_dir)
 	{
 		const char *verbose = getenv("UWIFI_HAL_VERBOSE");
 		const char *fix = getenv("UWIFI_FIX_RATE");
+		const char *rlog = getenv("UWIFI_TX_RATE_LOG");
+		const char *legacy = getenv("UWIFI_RA_LEGACY");
+		const char *nosgi = getenv("UWIFI_NO_SGI");
 
 		rtw_debug_verbose = (verbose != NULL);
+		/* Diagnostic (off by default): print the descriptor rate/rate_id/
+		 * mac_id of the first N data frames.  A negative value prints every
+		 * data frame (a runaway log). */
+		if (rlog != NULL) {
+			rtw_tx_rate_log = atoi(rlog);
+			fprintf(stderr, "debug: tx_rate_log=%d\n", rtw_tx_rate_log);
+		}
+		if (legacy != NULL && legacy[0] == '1') {
+			rtw_debug_ra_legacy = 1;
+			fprintf(stderr, "debug: ra_legacy=1\n");
+		}
+		if (nosgi != NULL && nosgi[0] == '1') {
+			rtw_debug_no_sgi = 1;
+			fprintf(stderr, "debug: no_sgi=1\n");
+		}
 		if (fix != NULL) {
 			unsigned long rate = strtoul(fix, NULL, 0);
 
