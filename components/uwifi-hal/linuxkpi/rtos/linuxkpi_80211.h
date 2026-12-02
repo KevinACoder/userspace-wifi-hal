@@ -125,6 +125,22 @@ void	lkpi80211_drv_hw_scan_cancel(struct ieee80211_hw *hw);
 /* ops->configure_filter(hw, changed, &total, 0) */
 int	lkpi80211_drv_filter(struct ieee80211_hw *hw, u32 changed, u32 total);
 
+/*
+ * The monitor receive state.  A monitor is not a driver interface on this port
+ * (the imported driver has no monitor vif type and is not taught one); it is a
+ * receive-filter state on the radio that already has its station port.  The
+ * call sets (on) or clears (off) IEEE80211_CONF_MONITOR, asks the driver for
+ * the accept-other-BSS filter (its configure_filter turns that into the
+ * hardware's accept-all-addresses bit and clears the BSSID filters) and tells
+ * the driver about the monitor configuration change.
+ *
+ * Order matters: the driver's start path rewrites the receive control
+ * register, so the caller must apply this after ops->start has succeeded, and
+ * re-apply it after every stop/start cycle.  -EOPNOTSUPP when the driver has
+ * no configure_filter.
+ */
+int	lkpi80211_drv_set_monitor(struct ieee80211_hw *hw, bool on);
+
 /* Interface lifetime: allocate the vif (type + addr + vif_data_size bytes of
  * zeroed driver-private area), call ops->add_interface, and hand it back.
  * `lkpi80211_drv_vif_remove` reverses it. */

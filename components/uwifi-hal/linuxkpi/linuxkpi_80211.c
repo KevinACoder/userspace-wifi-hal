@@ -2406,6 +2406,50 @@ lkpi80211_drv_filter(struct ieee80211_hw *hw, u32 changed, u32 total)
 	return -EOPNOTSUPP;
 }
 
+/*
+ * The monitor transition: the chip-wide receive filter a monitor role needs.
+ * A monitor is not a driver interface on this port (the imported driver has no
+ * monitor vif type and is not taught one); it is a receive-filter state on the
+ * radio that already has its station port.  FIF_OTHER_BSS is what the driver's
+ * configure_filter turns into the hardware's accept-all-addresses bit;
+ * FIF_BCN_PRBRESP_PROMISC clears the BSSID filters so beacons and probe
+ * responses from other BSSes are kept.  The other filter flags are deliberately
+ * not requested: FIF_ALLMULTI would clear the default multicast bit on the way
+ * back, FIF_FCSFAIL has no radiotap error path here, and control frames shorter
+ * than a three-address header never leave this port.
+ *
+ * Order matters: the driver's start path rewrites the receive control register,
+ * so the caller must apply this after ops->start has succeeded (and re-apply it
+ * after every stop/start cycle).
+ */
+int
+lkpi80211_drv_set_monitor(struct ieee80211_hw *hw, bool on)
+{
+	struct lkpi80211_hw_ctx *ctx;
+	u32 flags = FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC;
+	int ret;
+
+	if (hw == NULL)
+		return -EINVAL;
+	ctx = LKPI80211_CTX(hw);
+	if (on)
+		hw->conf.flags |= IEEE80211_CONF_MONITOR;
+	else
+		hw->conf.flags &= ~IEEE80211_CONF_MONITOR;
+	ret = lkpi80211_drv_filter(hw, flags, on ? flags : 0);
+	if (ret != 0) {
+		lkpi_printf(ULOG_ERROR_LEVEL,
+		    "lkpi80211: monitor filter %s failed (%d)\n",
+		    on ? "on" : "off", ret);
+		return ret;
+	}
+	if (ctx->ops->config != NULL)
+		(void)ctx->ops->config(hw, 0, IEEE80211_CONF_CHANGE_MONITOR);
+	lkpi_printf(ULOG_INFO_LEVEL, "lkpi80211: monitor %s\n",
+	    on ? "on" : "off");
+	return 0;
+}
+
 struct ieee80211_vif *
 lkpi80211_drv_vif_add(struct ieee80211_hw *hw, u8 type, const u8 addr[6])
 {
