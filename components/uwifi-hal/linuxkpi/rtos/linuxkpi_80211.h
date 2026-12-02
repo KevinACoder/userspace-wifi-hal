@@ -149,6 +149,20 @@ struct ieee80211_vif *lkpi80211_drv_vif_add(struct ieee80211_hw *hw, u8 type,
 void	lkpi80211_drv_vif_remove(struct ieee80211_hw *hw,
 	    struct ieee80211_vif *vif);
 
+/* ops->start_ap/stop_ap(hw, vif, &vif->bss_conf): mac80211 calls these when
+ * the AP BSS goes live / down (ieee80211_start_ap/stop).  rtw88's start_ap
+ * sets the AP transmit state and runs the RF calibration. */
+int	lkpi80211_drv_start_ap(struct ieee80211_hw *hw,
+	    struct ieee80211_vif *vif);
+void	lkpi80211_drv_stop_ap(struct ieee80211_hw *hw,
+	    struct ieee80211_vif *vif);
+
+/* ops->conf_tx(hw, vif, link_id, ac, params): the access-category EDCA
+ * parameters mac80211 hands the driver when an AP's queues are configured. */
+int	lkpi80211_drv_conf_tx(struct ieee80211_hw *hw,
+	    struct ieee80211_vif *vif, u16 ac,
+	    const struct ieee80211_tx_queue_params *params);
+
 /* ops->bss_info_changed(hw, vif, &vif->bss_conf, changed): the bridge fills
  * the vif's bss_conf fields it wants the driver to see, then calls this. */
 void	lkpi80211_drv_bss_changed(struct ieee80211_hw *hw,

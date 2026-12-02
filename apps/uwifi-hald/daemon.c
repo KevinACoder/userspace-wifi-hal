@@ -147,6 +147,7 @@ uwifi_daemon_run(const char *fw_dir)
 		const char *rlog = getenv("UWIFI_TX_RATE_LOG");
 		const char *legacy = getenv("UWIFI_RA_LEGACY");
 		const char *nosgi = getenv("UWIFI_NO_SGI");
+		const char *h2clog = getenv("UWIFI_H2C_LOG");
 
 		rtw_debug_verbose = (verbose != NULL);
 		/* Diagnostic (off by default): print the descriptor rate/rate_id/
@@ -163,6 +164,10 @@ uwifi_daemon_run(const char *fw_dir)
 		if (nosgi != NULL && nosgi[0] == '1') {
 			rtw_debug_no_sgi = 1;
 			fprintf(stderr, "debug: no_sgi=1\n");
+		}
+		if (h2clog != NULL && h2clog[0] == '1') {
+			rtw_h2c_log = 1;
+			fprintf(stderr, "debug: h2c_log=1\n");
 		}
 		if (fix != NULL) {
 			unsigned long rate = strtoul(fix, NULL, 0);

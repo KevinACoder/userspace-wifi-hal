@@ -403,6 +403,9 @@ static void rtw_fw_send_h2c_command_register(struct rtw_dev *rtwdev,
 
 	rtw_dbg(rtwdev, RTW_DBG_FW, "send H2C content %08x %08x\n", h2c->w0,
 		h2c->w1);
+	if (rtw_h2c_log)
+		rtw_info(rtwdev, "h2c_reg: w0=%08x w1=%08x\n", h2c->w0,
+			 h2c->w1);
 
 	lockdep_assert_held(&rtwdev->mutex);
 
@@ -459,6 +462,10 @@ static void rtw_fw_send_h2c_command(struct rtw_dev *rtwdev,
 		"send H2C content %02x%02x%02x%02x %02x%02x%02x%02x\n",
 		h2c[3], h2c[2], h2c[1], h2c[0],
 		h2c[7], h2c[6], h2c[5], h2c[4]);
+	if (rtw_h2c_log)
+		rtw_info(rtwdev, "h2c_box: %02x%02x%02x%02x %02x%02x%02x%02x\n",
+			 h2c[3], h2c[2], h2c[1], h2c[0],
+			 h2c[7], h2c[6], h2c[5], h2c[4]);
 
 	lockdep_assert_held(&rtwdev->mutex);
 

@@ -92,8 +92,23 @@ static int rtw_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 		}
 	}
 
-	if (changed & IEEE80211_CONF_CHANGE_CHANNEL)
+	if (changed & IEEE80211_CONF_CHANGE_CHANNEL) {
 		rtw_set_channel(rtwdev);
+		/*
+		 * The station role calibrates the new channel through
+		 * mgd_prepare_tx before AUTH.  An AP has no such exchange: its
+		 * calibration is start_ap's, which only covers the channel
+		 * programmed at start time, so a channel set afterwards would
+		 * leave need_rfk pending forever.  Run it here once the AP is
+		 * up (diagnostic, UWIFI_AP_RFK=1).
+		 */
+		if (rtwdev->ap_active &&
+		    rtw_core_env_flag("UWIFI_AP_RFK", false)) {
+			rtw_info(rtwdev, "ap_rfk: chan=%u after channel change\n",
+				 rtwdev->hal.current_channel);
+			rtw_chip_prepare_tx(rtwdev);
+		}
+	}
 
 	if ((changed & IEEE80211_CONF_CHANGE_IDLE) &&
 	    (hw->conf.flags & IEEE80211_CONF_IDLE) &&
@@ -481,6 +496,9 @@ static int rtw_ops_start_ap(struct ieee80211_hw *hw,
 	mutex_lock(&rtwdev->mutex);
 	rtw_write32_set(rtwdev, REG_TCR, BIT_TCR_UPDATE_HGQMD);
 	rtwdev->ap_active = true;
+	rtw_info(rtwdev, "start_ap: chan=%u bw=%u need_rfk=%d\n",
+		 rtwdev->hal.current_channel, rtwdev->hal.current_band_width,
+		 rtwdev->need_rfk);
 	rtw_store_op_chan(rtwdev, true);
 	chip->ops->phy_calibration(rtwdev);
 	mutex_unlock(&rtwdev->mutex);

@@ -2598,6 +2598,54 @@ lkpi80211_drv_vif_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 #define LKPI80211_VIF_CFG_FLAGS	(BSS_CHANGED_ASSOC | BSS_CHANGED_PS | \
 				 BSS_CHANGED_ARP_FILTER)
 
+/*
+ * The AP start/stop dispatch.  Linux mac80211 calls drv_start_ap from
+ * ieee80211_start_ap() when the access point BSS goes live (hostapd starting
+ * the interface) and drv_stop_ap when it goes down.  The driver's start_ap is
+ * where rtw88 sets the AP transmit state (ap_active, the TCR HGQMD bit) and
+ * runs the RF calibration the AP's own channel needs - the station role
+ * reaches the same calibration through mgd_prepare_tx before AUTH.  Without
+ * the dispatch an AP runs with need_rfk still set, i.e. uncalibrated.
+ */
+int
+lkpi80211_drv_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	struct lkpi80211_hw_ctx *ctx;
+
+	if (hw == NULL || vif == NULL)
+		return -EINVAL;
+	ctx = LKPI80211_CTX(hw);
+	if (ctx->ops->start_ap == NULL)
+		return -EOPNOTSUPP;
+	return ctx->ops->start_ap(hw, vif, &vif->bss_conf);
+}
+
+void
+lkpi80211_drv_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	struct lkpi80211_hw_ctx *ctx;
+
+	if (hw == NULL || vif == NULL)
+		return;
+	ctx = LKPI80211_CTX(hw);
+	if (ctx->ops->stop_ap != NULL)
+		ctx->ops->stop_ap(hw, vif, &vif->bss_conf);
+}
+
+int
+lkpi80211_drv_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+    u16 ac, const struct ieee80211_tx_queue_params *params)
+{
+	struct lkpi80211_hw_ctx *ctx;
+
+	if (hw == NULL || vif == NULL || params == NULL)
+		return -EINVAL;
+	ctx = LKPI80211_CTX(hw);
+	if (ctx->ops->conf_tx == NULL)
+		return -EOPNOTSUPP;
+	return ctx->ops->conf_tx(hw, vif, 0, ac, params);
+}
+
 void
 lkpi80211_drv_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     u64 changed)

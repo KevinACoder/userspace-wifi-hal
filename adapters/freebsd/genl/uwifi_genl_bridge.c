@@ -102,6 +102,30 @@ struct uwifi_bridge {
 	 */
 	int			tx_status_mgmt;
 	/*
+	 * Dispatch the mac80211 start_ap/stop_ap ops for an AP vif.  Off by
+	 * default for the AP-throughput A/B (UWIFI_AP_START_OP=1 enables it):
+	 * the op is where rtw88 sets its AP transmit state and runs the RF
+	 * calibration the station role gets through mgd_prepare_tx.
+	 */
+	int			ap_start_op;
+	int			ap_started;
+	/*
+	 * Diagnostic (UWIFI_AP_BSS_CFG=1): replay the mac80211 access-point
+	 * configuration our tunnel never carried - the beacon/Dtim bss_conf
+	 * bits, BSS_CHANGED_BEACON(_ENABLED) and the per-AC EDCA parameters
+	 * from drv_conf_tx.  Off by default.
+	 */
+	int			ap_bss_cfg;
+	int			ap_bss_cfg_done;
+	/*
+	 * Diagnostic (UWIFI_AP_AMPDU=1): mark access-point data frames as
+	 * A-MPDU capable (IEEE80211_TX_CTL_AMPDU), which is what mac80211's
+	 * txq path does once the driver's block-ack session is operational.
+	 * Off by default; tests whether the firmware's access-point HT
+	 * transmit path needs the aggregation-capable descriptor form.
+	 */
+	int			ap_ampdu;
+	/*
 	 * Monitor role (UWIFI_VIF_MONITOR from the kernel): a receive-filter
 	 * state on the station anchor vif, not a driver interface.  mon_freq is
 	 * the channel the kernel asked for, mon_enabled latches the HAL filter
@@ -433,6 +457,8 @@ bridge_tx(struct uwifi_genl_event *ev)
 	if (g_bridge.tx_status_data ||
 	    ((ev->flags & UWIFI_TX_F_MGMT) != 0 && g_bridge.tx_status_mgmt))
 		info->flags = IEEE80211_TX_CTL_REQ_TX_STATUS;
+	if (g_bridge.ap_ampdu && st != NULL && (fc0 & 0x0c) == 0x08)
+		info->flags |= IEEE80211_TX_CTL_AMPDU;
 	uwifi_bridge_cb(skb)->cookie = ev->cookie;
 	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
 	lkpi_txlat_mark(skb, LKPI_TXLAT_REQUEST);
@@ -662,6 +688,51 @@ bridge_handle(struct uwifi_genl_event *ev)
 					bridge_monitor_apply();
 			}
 		}
+		if (g_bridge.ap_start_op && g_bridge.started &&
+		    g_bridge.vif_type == NL80211_IFTYPE_AP &&
+		    g_bridge.vif != NULL && !g_bridge.ap_started) {
+			int rc = lkpi80211_drv_start_ap(g_bridge.hw,
+			    g_bridge.vif);
+
+			fprintf(stderr, "bridge: start_ap rc=%d\n", rc);
+			if (rc == 0)
+				g_bridge.ap_started = 1;
+		}
+		if (g_bridge.ap_bss_cfg && g_bridge.started &&
+		    g_bridge.vif_type == NL80211_IFTYPE_AP &&
+		    g_bridge.vif != NULL && !g_bridge.ap_bss_cfg_done) {
+			static const struct {
+				u16 txop, cw_min, cw_max;
+				u8 aifs;
+			} wmm[4] = {
+				{ 0, 15, 1023, 3 },	/* AC_BE */
+				{ 0, 15, 1023, 7 },	/* AC_BK */
+				{ 94, 7, 15, 2 },	/* AC_VI */
+				{ 47, 3, 7, 2 },	/* AC_VO */
+			};
+			struct ieee80211_bss_conf *conf =
+			    &g_bridge.vif->bss_conf;
+			unsigned int ac;
+
+			conf->enable_beacon = true;
+			conf->dtim_period = 2;
+			conf->beacon_int = 100;
+			lkpi80211_drv_bss_changed(g_bridge.hw, g_bridge.vif,
+			    BSS_CHANGED_BEACON_ENABLED | BSS_CHANGED_BEACON);
+			for (ac = 0; ac < 4; ac++) {
+				struct ieee80211_tx_queue_params params;
+
+				memset(&params, 0, sizeof(params));
+				params.txop = wmm[ac].txop;
+				params.cw_min = wmm[ac].cw_min;
+				params.cw_max = wmm[ac].cw_max;
+				params.aifs = wmm[ac].aifs;
+				(void)lkpi80211_drv_conf_tx(g_bridge.hw,
+				    g_bridge.vif, (u16)ac, &params);
+			}
+			fprintf(stderr, "bridge: ap_bss_cfg done\n");
+			g_bridge.ap_bss_cfg_done = 1;
+		}
 		break;
 	case UWIFI_EVT_STOP:
 		if (g_bridge.started) {
@@ -673,6 +744,10 @@ bridge_handle(struct uwifi_genl_event *ev)
 			if (g_bridge.mon_enabled) {
 				g_bridge.mon_enabled = 0;
 				stat_inc(&g_bridge.stats.mon_off);
+			}
+			if (g_bridge.ap_started && g_bridge.vif != NULL) {
+				lkpi80211_drv_stop_ap(g_bridge.hw, g_bridge.vif);
+				g_bridge.ap_started = 0;
 			}
 			lkpi80211_drv_stop(g_bridge.hw, false);
 			g_bridge.started = 0;
@@ -759,7 +834,19 @@ int
 uwifi_genl_bridge_register(void)
 {
 	memset(&g_bridge, 0, sizeof(g_bridge));
-	g_bridge.debug = getenv("UWIFI_BRIDGE_DEBUG") != NULL;
+	{
+		/*
+		 * "set but not 1" used to enable the per-frame bridge trace:
+		 * the AP-mode arms pass UWIFI_BRIDGE_DEBUG=0 intending it off,
+		 * and a set-but-zero variable is not a request for the trace -
+		 * the per-frame fprintf costs several times the throughput
+		 * (round 20261201-wifi-txpipe measured ~5x).  Parse the value
+		 * instead of the presence.
+		 */
+		const char *dbg = getenv("UWIFI_BRIDGE_DEBUG");
+
+		g_bridge.debug = (dbg != NULL && dbg[0] != '0');
+	}
 	/*
 	 * Data frames do not ask the firmware for a per-frame transmit status by
 	 * default: over USB that status arrives as a separate C2H report whose
@@ -780,6 +867,9 @@ uwifi_genl_bridge_register(void)
 			g_bridge.tx_status_data = 1;
 		if (m != NULL && m[0] == '0')
 			g_bridge.tx_status_mgmt = 0;
+		g_bridge.ap_start_op = getenv("UWIFI_AP_START_OP") != NULL;
+		g_bridge.ap_bss_cfg = getenv("UWIFI_AP_BSS_CFG") != NULL;
+		g_bridge.ap_ampdu = getenv("UWIFI_AP_AMPDU") != NULL;
 	}
 	fprintf(stderr, "bridge: tx_status_data=%d tx_status_mgmt=%d\n",
 	    g_bridge.tx_status_data, g_bridge.tx_status_mgmt);

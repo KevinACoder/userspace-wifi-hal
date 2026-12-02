@@ -60,6 +60,9 @@ struct rtw_debugfs;
  */
 extern bool rtw_debug_verbose;
 extern int rtw_tx_rate_log;
+/* Diagnostic (UWIFI_H2C_LOG=1): print every H2C command the driver hands to
+ * the firmware, so the AP and station role sequences can be compared. */
+extern int rtw_h2c_log;
 /* Diagnostic A/B (UWIFI_RA_LEGACY=1): program the peer's firmware RA table
  * with the legacy rate set only, so the firmware's own rate adaptation picks
  * a CCK/OFDM rate instead of an HT MCS.  Off by default. */
@@ -2296,6 +2299,8 @@ void rtw_core_scan_complete(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
 			    bool hw_scan);
 int rtw_core_start(struct rtw_dev *rtwdev);
 void rtw_core_census(struct rtw_dev *rtwdev, const char *phase);
+/* diagnostic environment switch (off/NULL = default) */
+bool rtw_core_env_flag(const char *name, bool dflt);
 void rtw_power_off(struct rtw_dev *rtwdev);
 void rtw_core_stop(struct rtw_dev *rtwdev);
 int rtw_chip_info_setup(struct rtw_dev *rtwdev);

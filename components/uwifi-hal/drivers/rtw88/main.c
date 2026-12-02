@@ -35,6 +35,7 @@ bool rtw_debug_verbose;
  * what separates "the AP sends at the fallback rate" from "the rate is
  * right and something else is the limit". */
 int rtw_tx_rate_log;
+int rtw_h2c_log;
 int rtw_debug_ra_legacy;
 int rtw_debug_no_sgi;
 
@@ -1598,7 +1599,7 @@ void rtw_core_scan_complete(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
 
 /* Small environment switch reader; the FreeBSD daemon is a userspace
  * process, so the diagnostic A/B knobs are plain environment variables. */
-static bool rtw_core_env_flag(const char *name, bool dflt)
+bool rtw_core_env_flag(const char *name, bool dflt)
 {
 	const char *env = getenv(name);
 
