@@ -42,6 +42,20 @@ filled for both band index spaces (the 5 GHz band's bitrates start at
 (18.5-18.9 Mbit/s, see below).  40 MHz, 11ac/VHT, A-MPDU aggregation and the
 DFS channels are not advertised yet.
 
+Monitor receive is supported on both paths.  The Linux development path keeps
+the kernel `mac80211` monitor interface and its radiotap header, and the HAL
+only opens the chip's receive filter to other BSSes and pins the channel.  The
+FreeBSD path creates a `net80211` monitor vap on the same wlandev; the bridge
+module attaches the radiotap headers and the userspace bridge selects the
+monitor receive state on the station anchor port.  Both paths passed the
+monitor gate 2/2 cold boots: beacons from the target access point with the
+expected SSID and 102.4 ms interval, radiotap channel matching the configured
+one, and unicast frames addressed to a second station that the default filter
+would drop (see `docs/GATES.md`).  Monitor is a test capability: it is not
+reachable from a product configuration, and frame injection, control frames,
+frames with a failed FCS, 5 GHz monitor and monitor-plus-station concurrency
+are not part of it.
+
 ## Throughput
 
 Report-only measurements on the development bench: one RTL8821CU adapter,
