@@ -3,6 +3,10 @@
  */
 
 #include <linux/devcoredump.h>
+/* The userspace port reads the diagnostic A/B switches with getenv(); the
+ * kernel header set has no declaration for it, and an implicit declaration
+ * truncates the returned pointer on a 64-bit target. */
+#include <stdlib.h>
 
 #include "main.h"
 #include "regd.h"

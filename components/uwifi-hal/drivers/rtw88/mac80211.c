@@ -324,6 +324,11 @@ static void rtw_ops_configure_filter(struct ieee80211_hw *hw,
 		changed_flags, *new_flags, rtwdev->hal.rcr);
 
 	rtw_write32(rtwdev, REG_RCR, rtwdev->hal.rcr);
+	/* Diagnostic: the monitor transition is the one place where the
+	 * accept-all-addresses bit changes, so the census prints the receive
+	 * control register on this side of the write too.  No effect unless
+	 * UWIFI_CORE_CENSUS is set. */
+	rtw_core_census(rtwdev, "configure_filter");
 
 	mutex_unlock(&rtwdev->mutex);
 }
