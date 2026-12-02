@@ -217,6 +217,7 @@ static int rtw_ops_add_interface(struct ieee80211_hw *hw,
 	rtw_vif_port_config(rtwdev, rtwvif, config);
 	rtw_core_port_switch(rtwdev, vif);
 	rtw_recalc_lps(rtwdev, vif);
+	rtw_core_census(rtwdev, "vif_add");
 
 	mutex_unlock(&rtwdev->mutex);
 

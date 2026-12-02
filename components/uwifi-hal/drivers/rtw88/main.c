@@ -1558,6 +1558,81 @@ void rtw_core_scan_complete(struct rtw_dev *rtwdev, struct ieee80211_vif *vif,
 		ieee80211_queue_work(rtwdev->hw, &rtwdev->ips_work);
 }
 
+/* Small environment switch reader; the FreeBSD daemon is a userspace
+ * process, so the diagnostic A/B knobs are plain environment variables. */
+static bool rtw_core_env_flag(const char *name, bool dflt)
+{
+	const char *env = getenv(name);
+
+	if (env == NULL || env[0] == '\0')
+		return (dflt);
+	return (env[0] != '0');
+}
+
+/*
+ * Register census for the access-point receive question (round README 7.18).
+ *
+ * The port's address - the one the chip's address filter compares unicast
+ * frames against - lives at 0x0610; the port net type is bits 16..17 of
+ * REG_CR, the beacon control byte at 0x0550 and the receive filter maps at
+ * 0x06a0..0x06a4.  add_interface writes them, and on the FreeBSD path the
+ * chip is then powered down and up again around the interface upper edge
+ * (hostapd's setup takes the last vap down -> UWIFI_EVT_STOP -> rtw_core_stop;
+ * the explicit `ifconfig up` starts it again).  Printing the registers on both
+ * sides of that cycle is how the loss is seen instead of inferred.
+ * UWIFI_CORE_CENSUS=1 turns it on; off by default.
+ */
+void rtw_core_census(struct rtw_dev *rtwdev, const char *phase)
+{
+	char mac[18], bssid[18];
+	u32 cr, rcr;
+	u16 flt0, flt1, flt2;
+	u8 a[ETH_ALEN], b[ETH_ALEN];
+	int i;
+
+	if (!rtw_core_env_flag("UWIFI_CORE_CENSUS", false))
+		return;
+
+	cr = rtw_read32(rtwdev, REG_CR);
+	rcr = rtw_read32(rtwdev, REG_RCR);
+	flt0 = rtw_read16(rtwdev, REG_RXFLTMAP0);
+	flt1 = rtw_read16(rtwdev, REG_RXFLTMAP1);
+	flt2 = rtw_read16(rtwdev, REG_RXFLTMAP2);
+	for (i = 0; i < ETH_ALEN; i++) {
+		a[i] = rtw_read8(rtwdev, 0x0610 + i);
+		b[i] = rtw_read8(rtwdev, 0x0618 + i);
+	}
+	snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 a[0], a[1], a[2], a[3], a[4], a[5]);
+	snprintf(bssid, sizeof(bssid), "%02x:%02x:%02x:%02x:%02x:%02x",
+		 b[0], b[1], b[2], b[3], b[4], b[5]);
+	rtw_info(rtwdev, "hal-census: phase=%s cr=0x%08x net_type=%u "
+		 "rcr=0x%08x flt0=0x%04x flt1=0x%04x flt2=0x%04x "
+		 "port0_mac=%s port0_bssid=%s\n",
+		 phase, cr, (unsigned int)((cr >> 16) & 0x3), rcr,
+		 flt0, flt1, flt2, mac, bssid);
+}
+
+/*
+ * Replay the per-port configuration after the chip has been powered up again.
+ * The imported driver already does this for the idle-state path
+ * (rtw_leave_ips -> rtw_restore_port_cfg_iter) but not in rtw_core_start
+ * itself, which is what the FreeBSD bridge's interface stop/start reaches.
+ * The station role recovers by accident: a scan stores its MAC back
+ * (rtw_core_scan_start/complete).  An access point does not scan, so its port
+ * address and net type stay at the reset values and the chip drops every
+ * unicast frame to the AP while broadcast frames (beacons, probe requests)
+ * still pass - exactly the AP-5 symptom.  UWIFI_CORE_REAPPLY_VIF=0 keeps the
+ * old behaviour for the A/B in README 7.18.
+ */
+static void rtw_restore_port_cfg_iter(void *data, struct ieee80211_vif *vif)
+{
+	struct rtw_dev *rtwdev = data;
+	struct rtw_vif *rtwvif = (struct rtw_vif *)vif->drv_priv;
+
+	rtw_vif_port_config(rtwdev, rtwvif, ~0u);
+}
+
 int rtw_core_start(struct rtw_dev *rtwdev)
 {
 	int ret;
@@ -1573,6 +1648,10 @@ int rtw_core_start(struct rtw_dev *rtwdev)
 
 	/* rcr reset after powered on */
 	rtw_write32(rtwdev, REG_RCR, rtwdev->hal.rcr);
+
+	if (rtw_core_env_flag("UWIFI_CORE_REAPPLY_VIF", true))
+		rtw_iterate_vifs(rtwdev, rtw_restore_port_cfg_iter, rtwdev);
+	rtw_core_census(rtwdev, "core_start");
 
 	ieee80211_queue_delayed_work(rtwdev->hw, &rtwdev->watch_dog_work,
 				     RTW_WATCH_DOG_DELAY_TIME);
