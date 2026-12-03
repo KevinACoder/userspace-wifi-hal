@@ -18,6 +18,11 @@ Two stack adapters share one HAL:
   tunnel.  net80211, `wpa_supplicant`, DHCP and the TCP/IP stack stay native
   and unmodified.  This is the product path and contains no GPL code and no
   LinuxKPI.
+- **OpenBSD** — a fixed `uwifi0` net80211 bridge plus a character-device
+  frame tunnel (`/dev/uwifi`).  net80211, the in-kernel WPA2 state machine,
+  DHCP and the TCP/IP stack stay native and unmodified; the userspace HAL
+  keeps only the chip, firmware and USB transport.  No GPL code, no LinuxKPI,
+  no loadable module.
 
 Target hardware: Realtek USB SoftMAC radios driven by the dual-licensed Linux
 `rtw88` code; the userspace OS layer is first-party BSD-3.
@@ -44,6 +49,10 @@ development path.  See `docs/GATES.md` for the acceptance gates and
 
 The RTL8822BU second radio uses the same registry, adapters and kernel bridge;
 only the registry row, the chip's build objects and its firmware are new.
+
+The OpenBSD path is functional on the RTL8822BU: cold-boot WPA2 association,
+DHCP and ping 20/20 passed 2/2 on RK3568.  See `adapters/openbsd/README.md`
+for the cdev wire contract, build and run instructions.
 
 Station support status:
 
