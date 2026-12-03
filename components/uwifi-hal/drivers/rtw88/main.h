@@ -78,6 +78,13 @@ extern u32 rtw_debug_data_nosta;
 extern u32 rtw_debug_data_rate[32];
 extern u32 rtw_debug_data_rateid[16];
 extern u32 rtw_debug_data_macid[64];
+/* Diagnostic (UWIFI_HAL_VERBOSE): distribution of the receive descriptor rate
+ * index over the whole run, printed by the SIGUSR1 stats dump.  This is the
+ * rate the peer actually transmitted at toward the station, i.e. the receive
+ * side's on-air truth; it separates "the AP sends us legacy low rates" from
+ * "the USB receive lane is the wall". */
+extern u32 rtw_debug_rx_desc_n;
+extern u32 rtw_debug_rx_desc_rate[64];
 /* Port transport tuning (UWIFI_USB_TX_BATCH, microseconds): coalescing window
  * before a transmit URB is built so one transfer can carry several frames.
  * 0 (default) keeps the upstream immediate one-frame behaviour. */

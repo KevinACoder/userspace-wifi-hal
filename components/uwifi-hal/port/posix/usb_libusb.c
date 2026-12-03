@@ -134,6 +134,17 @@ struct uwifi_libusb_worker {
 	uint64_t			complete_n;
 	uint64_t			retry_n;
 	uint64_t			kill_n;
+	/* Transport timing, printed under UWIFI_USB_STATS=1: the inline
+	 * transfer time (libusb_submit_transfer -> ugen read/write) and the
+	 * completion-delivery time (submit returned -> event-thread callback
+	 * landed on the worker's semaphore).  They separate "the USB transfer
+	 * itself is slow" from "the completion delivery is slow". */
+	uint64_t			stat_bytes;
+	uint64_t			stat_xfer_us_sum;
+	uint64_t			stat_xfer_us_max;
+	uint64_t			stat_wait_us_sum;
+	uint64_t			stat_wait_us_max;
+	uint64_t			stat_reported;
 };
 #endif /* __OpenBSD__ */
 
@@ -155,6 +166,7 @@ struct uwifi_libusb {
 	int			event_thread_started;
 	volatile int		stop;
 	int			debug;
+	int			usb_stats;	/* UWIFI_USB_STATS=1 */
 	/* Bring-up diagnostics: submit/completion/event-loop counters.  They
 	 * are printed only when a synchronous transfer times out, which is
 	 * the failure shape behind the -110 register-read reports. */
@@ -453,13 +465,17 @@ uwifi_obsd_wait_complete(struct libusb_transfer *xfer)
  */
 static int
 uwifi_obsd_submit_wait(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
-    int timeout_ms, int *status_out, int *actual_out, bool *leaked)
+    int timeout_ms, int *status_out, int *actual_out, bool *leaked,
+    uint64_t *xfer_us_out, uint64_t *wait_us_out)
 {
 	struct uwifi_obsd_wait *w;
 	struct timespec ts;
+	uint64_t t0, t1;
 	int rc;
 
 	*leaked = false;
+	*xfer_us_out = 0;
+	*wait_us_out = 0;
 	w = calloc(1, sizeof(*w));
 	if (w == NULL)
 		return -LKPI_USB_BE_ERR_NOMEM;
@@ -468,12 +484,15 @@ uwifi_obsd_submit_wait(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
 		return -LKPI_USB_BE_ERR_NOMEM;
 	}
 	xfer->user_data = w;
+	t0 = now_us();
 	rc = libusb_submit_transfer(xfer);
+	t1 = now_us();
 	if (rc != 0) {
 		sem_destroy(&w->sem);
 		free(w);
 		return map_libusb_error(rc);
 	}
+	*xfer_us_out = t1 - t0;
 	clock_gettime(CLOCK_REALTIME, &ts);
 	ts.tv_sec += (time_t)((timeout_ms + UWIFI_OBSD_CB_GRACE_MS + 999) /
 	    1000);
@@ -488,6 +507,7 @@ uwifi_obsd_submit_wait(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
 		*leaked = true;
 		return -LKPI_USB_BE_ERR_TIMEOUT;
 	}
+	*wait_us_out = now_us() - t1;
 	*status_out = w->status;
 	*actual_out = w->actual;
 	sem_destroy(&w->sem);
@@ -574,6 +594,51 @@ uwifi_obsd_stop_state(struct uwifi_libusb_worker *w,
 }
 
 /*
+ * Transport-timing counters, printed in blocks of 512 completions when
+ * UWIFI_USB_STATS=1.  Each line carries deltas since the previous line, so
+ * one run can be compared window by window without restarting the daemon.
+ * The two durations split the per-transfer cost into the inline ugen
+ * read/write (xfer) and the event-thread completion delivery (wait).
+ */
+static void
+uwifi_obsd_stats_add(struct uwifi_libusb_worker *w, uint64_t bytes,
+    uint64_t xfer_us, uint64_t wait_us)
+{
+	uint64_t n;
+
+	w->stat_bytes += bytes;
+	w->stat_xfer_us_sum += xfer_us;
+	if (xfer_us > w->stat_xfer_us_max)
+		w->stat_xfer_us_max = xfer_us;
+	w->stat_wait_us_sum += wait_us;
+	if (wait_us > w->stat_wait_us_max)
+		w->stat_wait_us_max = wait_us;
+	if (!w->usb->usb_stats)
+		return;
+	n = ++w->stat_reported;
+	if (n < 512)
+		return;
+	fprintf(stderr, "usb-stats: ep=0x%02x %s n=%llu bytes=%llu "
+	    "xfer_us_avg=%llu xfer_us_max=%llu wait_us_avg=%llu "
+	    "wait_us_max=%llu\n",
+	    w->ep != NULL ? w->ep->addr : 0,
+	    (w->ep != NULL &&
+	    (w->ep->addr & LIBUSB_ENDPOINT_DIR_MASK) != 0) ? "in" : "out",
+	    (unsigned long long)n,
+	    (unsigned long long)w->stat_bytes,
+	    (unsigned long long)(w->stat_xfer_us_sum / n),
+	    (unsigned long long)w->stat_xfer_us_max,
+	    (unsigned long long)(w->stat_wait_us_sum / n),
+	    (unsigned long long)w->stat_wait_us_max);
+	w->stat_bytes = 0;
+	w->stat_xfer_us_sum = 0;
+	w->stat_xfer_us_max = 0;
+	w->stat_wait_us_sum = 0;
+	w->stat_wait_us_max = 0;
+	w->stat_reported = 0;
+}
+
+/*
  * Bulk/interrupt IN: poll with a finite timeout and do not complete the URB
  * until a report arrives (an RX URB is armed once and waits for the device).
  * A timed-out read is reported by libusb_submit_transfer() itself, with no
@@ -597,6 +662,7 @@ uwifi_obsd_worker_in(struct uwifi_libusb_worker *w,
 	struct libusb_transfer *xfer;
 	int rc, status, actual, state, err;
 	bool leaked;
+	uint64_t xfer_us, wait_us;
 
 	if (q->len == 0) {
 		*len_out = 0;
@@ -624,8 +690,10 @@ uwifi_obsd_worker_in(struct uwifi_libusb_worker *w,
 		status = LIBUSB_TRANSFER_COMPLETED;
 		actual = 0;
 		leaked = false;
+		xfer_us = 0;
+		wait_us = 0;
 		rc = uwifi_obsd_submit_wait(usb, xfer, UWIFI_OBSD_IN_TIMEOUT_MS,
-		    &status, &actual, &leaked);
+		    &status, &actual, &leaked, &xfer_us, &wait_us);
 		if (rc != 0) {
 			if (!leaked)
 				libusb_free_transfer(xfer);
@@ -641,6 +709,8 @@ uwifi_obsd_worker_in(struct uwifi_libusb_worker *w,
 		}
 		libusb_free_transfer(xfer);
 		if (status == LIBUSB_TRANSFER_COMPLETED && actual > 0) {
+			uwifi_obsd_stats_add(w, (uint64_t)actual, xfer_us,
+			    wait_us);
 			*len_out = (uint32_t)actual;
 			return 0;
 		}
@@ -670,6 +740,7 @@ uwifi_obsd_worker_out(struct uwifi_libusb_worker *w,
 	struct libusb_transfer *xfer;
 	int rc, status, actual, state, err;
 	bool leaked = false;
+	uint64_t xfer_us = 0, wait_us = 0;
 
 	*len_out = 0;
 	state = uwifi_obsd_stop_state(w, q, &err);
@@ -693,13 +764,14 @@ uwifi_obsd_worker_out(struct uwifi_libusb_worker *w,
 	status = LIBUSB_TRANSFER_COMPLETED;
 	actual = 0;
 	rc = uwifi_obsd_submit_wait(usb, xfer, UWIFI_OBSD_OUT_TIMEOUT_MS,
-	    &status, &actual, &leaked);
+	    &status, &actual, &leaked, &xfer_us, &wait_us);
 	if (!leaked)
 		libusb_free_transfer(xfer);
 	if (rc != 0)
 		return rc;
 	if (status != LIBUSB_TRANSFER_COMPLETED)
 		return map_transfer_status((enum libusb_transfer_status)status);
+	uwifi_obsd_stats_add(w, (uint64_t)actual, xfer_us, wait_us);
 	*len_out = (uint32_t)actual;
 	return 0;
 }
@@ -826,15 +898,22 @@ uwifi_obsd_workers_stop(struct uwifi_libusb *usb)
 		w->started = 0;
 		if (w->ep != NULL)
 			w->ep->worker = NULL;
-		if (usb->debug)
+		if (usb->debug || usb->usb_stats)
 			fprintf(stderr, "[usb] openbsd: ep 0x%02x worker "
 			    "submits=%llu completions=%llu retries=%llu "
-			    "kills=%llu\n",
+			    "kills=%llu bytes=%llu xfer_us_sum=%llu "
+			    "xfer_us_max=%llu wait_us_sum=%llu "
+			    "wait_us_max=%llu\n",
 			    w->ep != NULL ? w->ep->addr : 0,
 			    (unsigned long long)w->submit_n,
 			    (unsigned long long)w->complete_n,
 			    (unsigned long long)w->retry_n,
-			    (unsigned long long)w->kill_n);
+			    (unsigned long long)w->kill_n,
+			    (unsigned long long)w->stat_bytes,
+			    (unsigned long long)w->stat_xfer_us_sum,
+			    (unsigned long long)w->stat_xfer_us_max,
+			    (unsigned long long)w->stat_wait_us_sum,
+			    (unsigned long long)w->stat_wait_us_max);
 		pthread_cond_destroy(&w->cond);
 		pthread_mutex_destroy(&w->lock);
 	}
@@ -858,6 +937,7 @@ uwifi_obsd_control_transfer(struct uwifi_libusb *usb,
 	struct libusb_transfer *xfer;
 	bool is_in, leaked = false;
 	uint64_t t0 = now_us();
+	uint64_t xfer_us = 0, wait_us = 0;
 	int rc, status, actual;
 
 	ctrl_buf = calloc(1, LIBUSB_CONTROL_SETUP_SIZE + setup->wLength);
@@ -880,7 +960,7 @@ uwifi_obsd_control_transfer(struct uwifi_libusb *usb,
 	status = LIBUSB_TRANSFER_COMPLETED;
 	actual = 0;
 	rc = uwifi_obsd_submit_wait(usb, xfer, UWIFI_OBSD_CTRL_TIMEOUT_MS,
-	    &status, &actual, &leaked);
+	    &status, &actual, &leaked, &xfer_us, &wait_us);
 	if (!leaked)
 		libusb_free_transfer(xfer);
 	if (rc == 0 && status != LIBUSB_TRANSFER_COMPLETED)
@@ -939,6 +1019,7 @@ uwifi_obsd_sync_urb(struct uwifi_libusb *usb, struct uwifi_libusb_ep *ep,
 	struct libusb_transfer *xfer;
 	bool leaked = false;
 	int rc, status, actual;
+	uint64_t xfer_us = 0, wait_us = 0;
 
 	xfer = libusb_alloc_transfer(0);
 	if (xfer == NULL)
@@ -956,7 +1037,7 @@ uwifi_obsd_sync_urb(struct uwifi_libusb *usb, struct uwifi_libusb_ep *ep,
 	status = LIBUSB_TRANSFER_COMPLETED;
 	actual = 0;
 	rc = uwifi_obsd_submit_wait(usb, xfer, (int)be->timeout, &status,
-	    &actual, &leaked);
+	    &actual, &leaked, &xfer_us, &wait_us);
 	if (!leaked)
 		libusb_free_transfer(xfer);
 	if (rc == 0 && status != LIBUSB_TRANSFER_COMPLETED)
@@ -1756,6 +1837,7 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	lkpi_usb_force_sync_set(false);
 	usb->stop = 0;
 	usb->debug = getenv("UWIFI_LIBUSB_DEBUG") != NULL;
+	usb->usb_stats = getenv("UWIFI_USB_STATS") != NULL;
 	if (pthread_create(&usb->event_thread, NULL,
 	    uwifi_libusb_event_thread, usb) != 0) {
 		snprintf(err, errlen, "cannot start libusb event thread");

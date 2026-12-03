@@ -128,6 +128,8 @@ u32 rtw_debug_data_nosta;
 u32 rtw_debug_data_rate[32];
 u32 rtw_debug_data_rateid[16];
 u32 rtw_debug_data_macid[64];
+u32 rtw_debug_rx_desc_n;
+u32 rtw_debug_rx_desc_rate[64];
 
 /* Called from the daemon's stats dump (SIGUSR1) while a test is running. */
 void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
@@ -164,6 +166,16 @@ void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
 	memset(rtw_debug_data_rateid, 0, sizeof(rtw_debug_data_rateid));
 	memset(rtw_debug_data_macid, 0, sizeof(rtw_debug_data_macid));
 	rtw_debug_data_nosta = 0;
+	/* Receive-side on-air truth: the descriptor rate index of every frame
+	 * the peer sent us (0 = 1M, 4 = 6M, 0x0b = 54M, 0x0c.. = MCS). */
+	rtw_info(rtwdev, "rxdesc n=%u\n", rtw_debug_rx_desc_n);
+	for (i = 0; i < 64; i++) {
+		if (rtw_debug_rx_desc_rate[i] != 0)
+			rtw_info(rtwdev, "rxdesc_rate[%d]=%u\n", i,
+				 rtw_debug_rx_desc_rate[i]);
+	}
+	memset(rtw_debug_rx_desc_rate, 0, sizeof(rtw_debug_rx_desc_rate));
+	rtw_debug_rx_desc_n = 0;
 }
 EXPORT_SYMBOL(rtw_debug_mask);
 /* EDCCA is enabled during normal behavior. For debugging purpose in

@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__linux__) || defined(__FreeBSD__)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 #include <time.h>
 #endif
 
@@ -57,7 +57,7 @@ static int lkpi_txlat_on;
 static u64
 lkpi_txlat_now_ns(void)
 {
-#if defined(__linux__) || defined(__FreeBSD__)
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
 	struct timespec ts;
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);

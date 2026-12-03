@@ -18,6 +18,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "uwifi_cdev_client.h"
 
@@ -49,6 +50,8 @@ main(int argc, char **argv)
 	uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 	char err[256];
 	unsigned int ignored = 0;
+	struct timespec t0, t1;
+	double elapsed_ms, per_rt_us;
 	uint32_t seq;
 	int rc;
 
@@ -63,6 +66,7 @@ main(int argc, char **argv)
 		uwifi_cdev_close(g);
 		return (1);
 	}
+	clock_gettime(CLOCK_MONOTONIC, &t0);
 	for (seq = 0; seq < ECHO_COUNT; seq++) {
 		uint8_t payload[ECHO_PAYLOAD];
 
@@ -115,10 +119,15 @@ main(int argc, char **argv)
 			break;
 		}
 	}
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+	elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+	    (double)(t1.tv_nsec - t0.tv_nsec) / 1000000.0;
+	per_rt_us = elapsed_ms * 1000.0 / ECHO_COUNT;
 	(void)uwifi_cdev_detach(g);
 	uwifi_cdev_close(g);
 	if (ignored != 0)
 		fprintf(stderr, "echo: ignored %u non-echo events\n", ignored);
-	printf("ECHO_OK n=%d\n", ECHO_COUNT);
+	printf("ECHO_OK n=%d elapsed_ms=%.1f per_rt_us=%.1f\n", ECHO_COUNT,
+	    elapsed_ms, per_rt_us);
 	return (0);
 }

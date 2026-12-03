@@ -231,6 +231,12 @@ static void rtw_rx_fill_rx_status(struct rtw_dev *rtwdev,
 				    &rx_status->nss);
 	}
 
+	if (rtw_debug_verbose) {
+		if (pkt_stat->rate < 64)
+			rtw_debug_rx_desc_rate[pkt_stat->rate]++;
+		rtw_debug_rx_desc_n++;
+	}
+
 	rx_status->flag |= RX_FLAG_MACTIME_START;
 	rx_status->mactime = pkt_stat->tsf_low;
 
