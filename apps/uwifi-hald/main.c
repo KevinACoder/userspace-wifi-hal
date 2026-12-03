@@ -51,7 +51,7 @@ uwifi_sleep_ms(unsigned int ms)
 	(void)nanosleep(&ts, NULL);
 }
 
-#ifdef __FreeBSD__
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
 int uwifi_daemon_run(const char *fw_dir, const char *chip_name);
 #endif
 
@@ -243,11 +243,11 @@ main(int argc, char **argv)
 	lkpi_core_init();
 	lkpi_log_sink_register(log_sink);
 	if (daemon_flag) {
-#ifdef __FreeBSD__
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
 		fflush(NULL);
 		_exit(uwifi_daemon_run(fw_dir, chip_name) == 0 ? 0 : 1);
 #else
-		fprintf(stderr, "daemon mode is only available on FreeBSD\n");
+		fprintf(stderr, "daemon mode is only available on FreeBSD/OpenBSD\n");
 		return (2);
 #endif
 	}

@@ -371,6 +371,7 @@ osSemaphoreDelete(osSemaphoreId_t semaphore_id)
 /* timers                                                              */
 /* ------------------------------------------------------------------ */
 
+#ifndef __OpenBSD__
 struct os_timer {
 	timer_t		timer;
 	osTimerFunc_t	func;
@@ -457,6 +458,8 @@ osTimerDelete(osTimerId_t timer_id)
 	free(timer_id);
 	return osOK;
 }
+
+#endif /* !__OpenBSD__ */
 
 /* ------------------------------------------------------------------ */
 /* message queues                                                      */

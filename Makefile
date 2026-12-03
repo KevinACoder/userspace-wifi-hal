@@ -23,6 +23,8 @@ BUILD_DIR	:= build
 HAL_DIR		:= $(BUILD_DIR)/hal
 STACK_OPS_TEST	:= $(HOST_DIR)/test_stack_ops
 CHIP_REGISTRY_TEST := $(HOST_DIR)/test_chip_registry
+TIMER_TEST	:= $(HOST_DIR)/test_cmsis_timer
+CDEV_CODEC_TEST := $(HOST_DIR)/test_cdev_codec
 HAL_BIN		:= $(HAL_DIR)/uwifi-hald
 HWSIM_BIN	:= $(BUILD_DIR)/hwsim/uwifi-hwsim
 
@@ -131,6 +133,28 @@ FREEBSD_CFLAGS := $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 		  -include unistd.h -include time.h
 FREEBSD_LIBS := -L$(FREEBSD_SYSROOT)/usr/lib -lusb -lpthread -lrt -lm
 
+# OpenBSD/arm64 native build (the board's clang and the ports libusb).
+# There is no librt on OpenBSD; pthread/sem live in libpthread while the
+# mutex/condvar core is in libc.
+OPENBSD_DIR	:= $(BUILD_DIR)/openbsd
+OPENBSD_BIN	:= $(OPENBSD_DIR)/uwifi-hald
+OPENBSD_ECHO	:= $(OPENBSD_DIR)/uwifi-cdev-echo
+OPENBSD_USB_CFLAGS ?= -I/usr/local/include
+OPENBSD_USB_LIBS   ?= -L/usr/local/lib -lusb-1.0
+OPENBSD_CPPFLAGS := -Iinclude -Iadapters/freebsd/genl -Iadapters/openbsd \
+		    $(HAL_CPPFLAGS) $(OPENBSD_USB_CFLAGS)
+OPENBSD_CFLAGS	:= $(HAL_CFLAGS) -D_BSD_SOURCE
+OPENBSD_LIBS	:= $(OPENBSD_USB_LIBS) -lpthread -lm
+OPENBSD_SRCS	:= $(HAL_CORE_SRCS) $(APPDIR)/main.c $(APPDIR)/daemon.c \
+		    adapters/freebsd/genl/uwifi_genl_bridge.c \
+		    adapters/openbsd/uwifi_cdev_client.c \
+		    adapters/openbsd/uwifi_cdev_compat.c \
+		    components/uwifi-hal/port/openbsd/timer_obsd.c
+OPENBSD_OBJS	:= $(patsubst %.c,$(OPENBSD_DIR)/%.o,$(OPENBSD_SRCS))
+OPENBSD_ECHO_SRCS := adapters/openbsd/uwifi_cdev_client.c tools/uwifi-cdev-echo.c
+OPENBSD_ECHO_OBJS := $(patsubst %.c,$(OPENBSD_DIR)/%.o,$(OPENBSD_ECHO_SRCS))
+OPENBSD_ECHO_LIBS := -lpthread
+
 # FreeBSD genl mock: hardware-independent receiver for the if_uwifi bridge.
 # Both variants link the product client; the legacy variant selects the pre-fix
 # one-message-per-recv parser from tests/freebsd/genl_mock/legacy_recv.c via a
@@ -148,15 +172,19 @@ MOCK_CFLAGS	:= $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 
 .PHONY: all host hal bsd-only check-license check-public-language clean \
 	linux-aarch64 linux-hwsim linux-hwsim-aarch64 freebsd-aarch64 \
-	mock-freebsd
+	openbsd mock-freebsd
 
 all: host
 
-host: $(STACK_OPS_TEST) $(CHIP_REGISTRY_TEST)
+host: $(STACK_OPS_TEST) $(CHIP_REGISTRY_TEST) $(TIMER_TEST) $(CDEV_CODEC_TEST)
 	@echo "== stack_ops contract vectors =="
 	@$(STACK_OPS_TEST)
 	@echo "== chip registry contract test =="
 	@$(CHIP_REGISTRY_TEST)
+	@echo "== cmsis timer contract test =="
+	@$(TIMER_TEST)
+	@echo "== cdev wire codec contract test =="
+	@$(CDEV_CODEC_TEST)
 
 $(STACK_OPS_TEST): tests/host/stack_ops/test_stack_ops.c \
 		components/uwifi-port/include/uwifi/types.h \
@@ -174,6 +202,29 @@ $(CHIP_REGISTRY_TEST): tests/host/chip_registry/test_chip_registry.c \
 		-Icomponents/uwifi-hal/port/posix/include $(CFLAGS) \
 		-o $@ tests/host/chip_registry/test_chip_registry.c \
 		components/uwifi-hal/port/posix/uwifi_chip.c
+
+# The OpenBSD timer backend is plain POSIX, so its contract is testable on
+# the development host even though it is only built for OpenBSD.
+$(TIMER_TEST): tests/host/cmsis_timer/test_cmsis_timer.c \
+		components/uwifi-hal/port/openbsd/timer_obsd.c \
+		components/uwifi-hal/port/posix/include/os/cmsis2/cmsis2.h
+	@mkdir -p $(HOST_DIR)
+	$(CC) -std=gnu11 -O2 -g -Wall -Wextra -Werror \
+		-D_POSIX_C_SOURCE=200809L \
+		-Icomponents/uwifi-hal/port/posix/include \
+		-o $@ tests/host/cmsis_timer/test_cmsis_timer.c \
+		components/uwifi-hal/port/openbsd/timer_obsd.c -lpthread
+
+# Hardware independent; -std=gnu11 is required because glibc hides
+# <endian.h> htole*/le*toh under the strict -std=c11 of CFLAGS.
+$(CDEV_CODEC_TEST): tests/host/cdev_codec/test_cdev_codec.c \
+		adapters/openbsd/uwifi_cdev_client.c \
+		adapters/openbsd/uwifi_cdev_client.h include/uwifi_cdev.h
+	@mkdir -p $(HOST_DIR)
+	$(CC) -std=gnu11 -O2 -g -Wall -Wextra -Werror \
+		-Iinclude -Iadapters/openbsd -o $@ \
+		tests/host/cdev_codec/test_cdev_codec.c \
+		adapters/openbsd/uwifi_cdev_client.c -lpthread
 
 hal: $(HAL_BIN)
 
@@ -234,6 +285,20 @@ $(FREEBSD_BIN): $(FREEBSD_OBJS)
 $(FREEBSD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(FREEBSD_CC) $(FREEBSD_CPPFLAGS) $(FREEBSD_CFLAGS) -c $< -o $@
+
+openbsd: $(OPENBSD_BIN) $(OPENBSD_ECHO)
+
+$(OPENBSD_BIN): $(OPENBSD_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ $(OPENBSD_OBJS) $(OPENBSD_LIBS)
+
+$(OPENBSD_ECHO): $(OPENBSD_ECHO_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ $(OPENBSD_ECHO_OBJS) $(OPENBSD_ECHO_LIBS)
+
+$(OPENBSD_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(OPENBSD_CPPFLAGS) $(OPENBSD_CFLAGS) -c $< -o $@
 
 # --- hardware-independent receive-path A/B fixture ----------------------
 mock-freebsd: $(MOCK_FIXED) $(MOCK_LEGACY)

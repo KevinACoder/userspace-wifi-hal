@@ -55,10 +55,20 @@ uwifi_sleep_ms(unsigned int ms)
 /* objects handed to the engine                                        */
 /* ------------------------------------------------------------------ */
 
+#define UWIFI_MAX_EPS	8
+
+struct uwifi_libusb;
+#ifdef __OpenBSD__
+struct uwifi_libusb_worker;
+#endif
+
 struct uwifi_libusb_ep {
 	uint8_t		addr;	/* bEndpointAddress, 0 for ep0 */
 	uint8_t		type;	/* USB_ENDPOINT_XFER_* */
 	uint8_t		maxp_hi;	/* high-bandwidth companion, unused */
+#ifdef __OpenBSD__
+	struct uwifi_libusb_worker *worker;	/* async lane, see below */
+#endif
 };
 
 struct uwifi_libusb_dev {
@@ -70,7 +80,62 @@ struct uwifi_libusb_dev {
 	uint16_t		pid;
 };
 
-#define UWIFI_MAX_EPS	8
+#ifdef __OpenBSD__
+/*
+ * OpenBSD transport lane.
+ *
+ * libusb 1.0.30's OpenBSD backend is the "Synchronous OpenBSD backend": it
+ * opens the ugen(4) endpoint node and performs read(2)/write(2) inside
+ * libusb_submit_transfer(), then signals the completion for the event thread
+ * afterwards; libusb_cancel_transfer() returns LIBUSB_ERROR_NOT_SUPPORTED
+ * and a transfer with timeout 0 waits forever.  The engine submits RX URBs
+ * with timeout 0 and expects a non-blocking submit, so every non-control
+ * endpoint gets one worker thread with its own URB FIFO: submit only
+ * enqueues, the worker runs one transfer at a time, and the event thread
+ * stays the only libusb event pump.
+ *
+ * The engine still keeps one URB in flight per endpoint, but its drain thread
+ * arms the next URB before running the driver completion callback, so two
+ * backend items can briefly overlap (the completion of item N and the submit
+ * of item N+1); the FIFO covers that.
+ */
+#define UWIFI_OBSD_IN_TIMEOUT_MS	200	/* bulk/interrupt IN poll slice */
+#define UWIFI_OBSD_OUT_TIMEOUT_MS	1000	/* one-shot bulk/interrupt OUT */
+#define UWIFI_OBSD_CTRL_TIMEOUT_MS	5000	/* control transfer */
+#define UWIFI_OBSD_CB_GRACE_MS		2000	/* event-thread callback margin */
+#define UWIFI_OBSD_KILL_WAIT_MS		(UWIFI_OBSD_OUT_TIMEOUT_MS + 3000)
+
+/* one queued URB of an endpoint worker; refcounted because a kill may still
+ * be waiting on it after the worker delivered the completion */
+struct uwifi_libusb_qitem {
+	struct uwifi_libusb_qitem *next;
+	struct lkpi_usb_be_urb	*be;
+	void			*buf;	/* transfer_buffer snapshot */
+	uint32_t		len;
+	uint8_t			addr;
+	uint8_t			type;
+	int			refs;	/* worker + kill waiters */
+	int			cancelled;	/* kill requested */
+	int			retired;	/* completion delivered */
+};
+
+struct uwifi_libusb_worker {
+	struct uwifi_libusb		*usb;
+	struct uwifi_libusb_ep		*ep;
+	pthread_t			thread;
+	pthread_mutex_t			lock;
+	pthread_cond_t			cond;
+	struct uwifi_libusb_qitem	*head;
+	struct uwifi_libusb_qitem	*tail;
+	struct uwifi_libusb_qitem	*cur;	/* in flight */
+	int				started;
+	int				stop;
+	uint64_t			submit_n;
+	uint64_t			complete_n;
+	uint64_t			retry_n;
+	uint64_t			kill_n;
+};
+#endif /* __OpenBSD__ */
 
 struct uwifi_libusb {
 	struct uwifi_libusb_dev	dev;
@@ -103,9 +168,17 @@ struct uwifi_libusb {
 	uint64_t		last_loop_us;
 	int			last_evt_rc;
 	int			last_evt_errno;
+#ifdef __OpenBSD__
+	struct uwifi_libusb_worker workers[UWIFI_MAX_EPS];
+	uint64_t		stat_abandoned;
+#endif
 };
 
 static struct uwifi_libusb *g_uwifi_usb;
+
+/* defined after uwifi_libusb_open(); the OpenBSD worker-start failure path
+ * tears the half-open handle down through the normal close sequence */
+void	uwifi_libusb_close(struct uwifi_libusb *usb);
 
 /* ------------------------------------------------------------------ */
 /* error mapping                                                       */
@@ -168,6 +241,10 @@ map_transfer_status(enum libusb_transfer_status st)
 /* asynchronous transfers                                              */
 /* ------------------------------------------------------------------ */
 
+#ifndef __OpenBSD__
+/* The asynchronous lane of the non-OpenBSD backends completes directly from
+ * the libusb event thread; OpenBSD queues URBs for an endpoint worker and
+ * uses the wait record below instead. */
 struct uwifi_libusb_xfer {
 	struct lkpi_usb_be_urb	*be;
 	struct libusb_transfer	*xfer;
@@ -195,6 +272,7 @@ xfer_complete(struct libusb_transfer *xfer)
 	libusb_free_transfer(xfer);
 	free(x);
 }
+#endif /* !__OpenBSD__ */
 
 /* ------------------------------------------------------------------ */
 /* the seam                                                            */
@@ -208,7 +286,11 @@ xfer_complete(struct libusb_transfer *xfer)
  * transfer now goes through the event thread: submit asynchronously and wait
  * on a semaphore for the callback.  The libusb API is thread-safe; the event
  * thread is the only event pump.
+ *
+ * Not built on OpenBSD: its synchronous backend performs the transfer inside
+ * libusb_submit_transfer() and the OpenBSD lane below has its own wait shape.
  */
+#ifndef __OpenBSD__
 struct uwifi_sync_wait {
 	sem_t	sem;
 	int	status;		/* libusb_transfer_status */
@@ -323,6 +405,675 @@ uwifi_libusb_sync_xfer(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
 		return -LKPI_USB_BE_ERR_IO;
 	}
 }
+#endif /* !__OpenBSD__ */
+
+#ifdef __OpenBSD__
+/* ------------------------------------------------------------------ */
+/* OpenBSD synchronous-backend transport                               */
+/* ------------------------------------------------------------------ */
+
+/* one wait record per transfer that libusb_submit_transfer() performed
+ * inline; the event thread runs the completion callback later.  It is
+ * heap-allocated because an abandoned wait must survive as a leak instead of
+ * leaving a late callback a dead stack frame to write into. */
+struct uwifi_obsd_wait {
+	sem_t	sem;
+	int	status;		/* libusb_transfer_status */
+	int	actual;		/* actual_length */
+};
+
+static void LIBUSB_CALL
+uwifi_obsd_wait_complete(struct libusb_transfer *xfer)
+{
+	struct uwifi_obsd_wait *w = xfer->user_data;
+
+	if (g_uwifi_usb != NULL) {
+		g_uwifi_usb->stat_done++;
+		g_uwifi_usb->last_done_us = now_us();
+	}
+	if (w == NULL)
+		return;
+	w->status = xfer->status;
+	w->actual = (int)xfer->actual_length;
+	sem_post(&w->sem);
+}
+
+/*
+ * Submit one transfer and wait for the event thread to deliver its completion.
+ *
+ * The synchronous OpenBSD backend runs the transfer inside
+ * libusb_submit_transfer(): a return of 0 means "done, completion queued for
+ * the event thread"; any error return means no completion will ever be
+ * queued (notably LIBUSB_ERROR_TIMEOUT - do not wait on the semaphore then).
+ *
+ * A wait timeout means the event thread is not consuming completions.  The
+ * transfer and this wait record stay owned by libusb and the late callback:
+ * they are leaked deliberately (logged once) and *leaked is set, so the
+ * caller keeps its hands off both.
+ */
+static int
+uwifi_obsd_submit_wait(struct uwifi_libusb *usb, struct libusb_transfer *xfer,
+    int timeout_ms, int *status_out, int *actual_out, bool *leaked)
+{
+	struct uwifi_obsd_wait *w;
+	struct timespec ts;
+	int rc;
+
+	*leaked = false;
+	w = calloc(1, sizeof(*w));
+	if (w == NULL)
+		return -LKPI_USB_BE_ERR_NOMEM;
+	if (sem_init(&w->sem, 0, 0) != 0) {
+		free(w);
+		return -LKPI_USB_BE_ERR_NOMEM;
+	}
+	xfer->user_data = w;
+	rc = libusb_submit_transfer(xfer);
+	if (rc != 0) {
+		sem_destroy(&w->sem);
+		free(w);
+		return map_libusb_error(rc);
+	}
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += (time_t)((timeout_ms + UWIFI_OBSD_CB_GRACE_MS + 999) /
+	    1000);
+	if (sem_timedwait(&w->sem, &ts) != 0) {
+		if (usb != NULL) {
+			usb->stat_abandoned++;
+			if (usb->stat_abandoned == 1)
+				fprintf(stderr, "[usb] openbsd: completion "
+				    "wait abandoned (event thread stalled); "
+				    "leaking the transfer\n");
+		}
+		*leaked = true;
+		return -LKPI_USB_BE_ERR_TIMEOUT;
+	}
+	*status_out = w->status;
+	*actual_out = w->actual;
+	sem_destroy(&w->sem);
+	free(w);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* per-endpoint URB worker                                             */
+/* ------------------------------------------------------------------ */
+
+static void
+uwifi_obsd_qput(struct uwifi_libusb_worker *w, struct uwifi_libusb_qitem *q)
+{
+	bool freeit = false;
+
+	pthread_mutex_lock(&w->lock);
+	if (--q->refs == 0)
+		freeit = true;
+	pthread_mutex_unlock(&w->lock);
+	if (freeit)
+		free(q);
+}
+
+/*
+ * Deliver the one completion the engine is owed for this queue item and drop
+ * the worker's reference.  be->hcpriv is cleared under the worker lock before
+ * the engine callback runs, so a concurrent kill either owns the item (and
+ * sees the retire flag) or finds nothing to cancel.  The completion runs
+ * before q->retired is published: a kill waiter only returns once the engine
+ * itself has the completion, so its kill-quiesce loop sees DONE instead of
+ * re-killing an urb that is still marked INFLIGHT.  After be->complete() this
+ * item must not touch be again: the engine may have re-armed and refilled the
+ * same backend urb while the completion was being delivered.
+ */
+static void
+uwifi_obsd_qretire(struct uwifi_libusb_worker *w, struct uwifi_libusb_qitem *q,
+    uint32_t actual, int err)
+{
+	struct lkpi_usb_be_urb *be = q->be;
+
+	pthread_mutex_lock(&w->lock);
+	w->cur = NULL;
+	be->actual_length = actual;
+	be->errorcode = err;
+	be->hcpriv = NULL;
+	pthread_mutex_unlock(&w->lock);
+
+	w->complete_n++;
+	if (w->usb->debug)
+		fprintf(stderr, "[usb] openbsd: ep 0x%02x complete actual=%u "
+		    "err=%d cancelled=%d\n", q->addr, actual, err,
+		    q->cancelled);
+	if (be->complete != NULL)
+		be->complete(be->arg, err == 0 ? (int)actual : 0);
+
+	pthread_mutex_lock(&w->lock);
+	q->retired = 1;
+	pthread_cond_broadcast(&w->cond);
+	pthread_mutex_unlock(&w->lock);
+	uwifi_obsd_qput(w, q);
+}
+
+/*
+ * 0 = run the transfer, 1 = the URB was cancelled, 2 = the worker is
+ * shutting down (a queued or in-flight URB is completed with the error).
+ */
+static int
+uwifi_obsd_stop_state(struct uwifi_libusb_worker *w,
+    struct uwifi_libusb_qitem *q, int *err_out)
+{
+	int state = 0;
+
+	pthread_mutex_lock(&w->lock);
+	if (w->stop) {
+		state = 2;
+		*err_out = -LKPI_USB_BE_ERR_SHUTDOWN;
+	} else if (q->cancelled) {
+		state = 1;
+		*err_out = -LKPI_USB_BE_ERR_CANCELLED;
+	}
+	pthread_mutex_unlock(&w->lock);
+	return state;
+}
+
+/*
+ * Bulk/interrupt IN: poll with a finite timeout and do not complete the URB
+ * until a report arrives (an RX URB is armed once and waits for the device).
+ * A timed-out read is reported by libusb_submit_transfer() itself, with no
+ * completion queued; a short read is a successful completion carrying the
+ * bytes.
+ *
+ * O2 risk: ugen(4) reads at most 1024 bytes per USB transfer and stops its
+ * read loop on the first short packet (sys/dev/usb/ugen.c, UGEN_BBSIZE).  A
+ * report whose length is an exact multiple of 1024 makes ugen wait for the
+ * next packet (up to the timeout); if none arrives the whole read fails and
+ * the bytes already buffered in that call are lost.  This first version does
+ * not chunk the URB into 1024-byte reads, because a chunk boundary would also
+ * split a larger aggregated report; a descriptor-aware or chunked variant may
+ * replace it if O2 shows exact-1024-multiple reports on the wire.
+ */
+static int
+uwifi_obsd_worker_in(struct uwifi_libusb_worker *w,
+    struct uwifi_libusb_qitem *q, uint32_t *len_out)
+{
+	struct uwifi_libusb *usb = w->usb;
+	struct libusb_transfer *xfer;
+	int rc, status, actual, state, err;
+	bool leaked;
+
+	if (q->len == 0) {
+		*len_out = 0;
+		return 0;
+	}
+	for (;;) {
+		state = uwifi_obsd_stop_state(w, q, &err);
+		if (state != 0)
+			return err;
+		xfer = libusb_alloc_transfer(0);
+		if (xfer == NULL)
+			return -LKPI_USB_BE_ERR_NOMEM;
+		if (q->type == USB_ENDPOINT_XFER_INT) {
+			libusb_fill_interrupt_transfer(xfer, usb->dev.handle,
+			    q->addr, q->buf, (int)q->len,
+			    uwifi_obsd_wait_complete, NULL,
+			    UWIFI_OBSD_IN_TIMEOUT_MS);
+		} else {
+			libusb_fill_bulk_transfer(xfer, usb->dev.handle,
+			    q->addr, q->buf, (int)q->len,
+			    uwifi_obsd_wait_complete, NULL,
+			    UWIFI_OBSD_IN_TIMEOUT_MS);
+		}
+		w->submit_n++;
+		status = LIBUSB_TRANSFER_COMPLETED;
+		actual = 0;
+		leaked = false;
+		rc = uwifi_obsd_submit_wait(usb, xfer, UWIFI_OBSD_IN_TIMEOUT_MS,
+		    &status, &actual, &leaked);
+		if (rc != 0) {
+			if (!leaked)
+				libusb_free_transfer(xfer);
+			if (leaked)
+				return -LKPI_USB_BE_ERR_TIMEOUT;
+			if (rc == -LKPI_USB_BE_ERR_TIMEOUT) {
+				/* no data this round: not an URB outcome,
+				 * keep waiting for the device */
+				w->retry_n++;
+				continue;
+			}
+			return rc;
+		}
+		libusb_free_transfer(xfer);
+		if (status == LIBUSB_TRANSFER_COMPLETED && actual > 0) {
+			*len_out = (uint32_t)actual;
+			return 0;
+		}
+		if (status == LIBUSB_TRANSFER_COMPLETED) {
+			/* zero-length completion (interrupt poll timeout or
+			 * a zero-length packet) carries no RX report */
+			w->retry_n++;
+			continue;
+		}
+		return map_transfer_status(
+		    (enum libusb_transfer_status)status);
+	}
+}
+
+/*
+ * Bulk/interrupt OUT: one submit with a finite timeout, then complete the URB
+ * on success, timeout or error - a timed-out OUT has an unknown device-side
+ * state, so it must not be retried here.  URB_ZERO_PACKET is not forwarded:
+ * the OpenBSD backend refuses LIBUSB_TRANSFER_ADD_ZERO_PACKET, and a bulk
+ * write to ugen runs to completion as a byte stream.
+ */
+static int
+uwifi_obsd_worker_out(struct uwifi_libusb_worker *w,
+    struct uwifi_libusb_qitem *q, uint32_t *len_out)
+{
+	struct uwifi_libusb *usb = w->usb;
+	struct libusb_transfer *xfer;
+	int rc, status, actual, state, err;
+	bool leaked = false;
+
+	*len_out = 0;
+	state = uwifi_obsd_stop_state(w, q, &err);
+	if (state != 0)
+		return err;
+	if (q->len == 0)
+		return 0;
+	xfer = libusb_alloc_transfer(0);
+	if (xfer == NULL)
+		return -LKPI_USB_BE_ERR_NOMEM;
+	if (q->type == USB_ENDPOINT_XFER_INT) {
+		libusb_fill_interrupt_transfer(xfer, usb->dev.handle, q->addr,
+		    q->buf, (int)q->len, uwifi_obsd_wait_complete, NULL,
+		    UWIFI_OBSD_OUT_TIMEOUT_MS);
+	} else {
+		libusb_fill_bulk_transfer(xfer, usb->dev.handle, q->addr,
+		    q->buf, (int)q->len, uwifi_obsd_wait_complete, NULL,
+		    UWIFI_OBSD_OUT_TIMEOUT_MS);
+	}
+	w->submit_n++;
+	status = LIBUSB_TRANSFER_COMPLETED;
+	actual = 0;
+	rc = uwifi_obsd_submit_wait(usb, xfer, UWIFI_OBSD_OUT_TIMEOUT_MS,
+	    &status, &actual, &leaked);
+	if (!leaked)
+		libusb_free_transfer(xfer);
+	if (rc != 0)
+		return rc;
+	if (status != LIBUSB_TRANSFER_COMPLETED)
+		return map_transfer_status((enum libusb_transfer_status)status);
+	*len_out = (uint32_t)actual;
+	return 0;
+}
+
+static void *
+uwifi_obsd_worker_thread(void *arg)
+{
+	struct uwifi_libusb_worker *w = arg;
+	struct uwifi_libusb_qitem *q;
+	uint32_t actual;
+	int err, state;
+
+	for (;;) {
+		pthread_mutex_lock(&w->lock);
+		while (w->head == NULL && !w->stop)
+			pthread_cond_wait(&w->cond, &w->lock);
+		if (w->head == NULL && w->stop) {
+			pthread_mutex_unlock(&w->lock);
+			break;
+		}
+		q = w->head;
+		w->head = q->next;
+		if (w->head == NULL)
+			w->tail = NULL;
+		w->cur = q;
+		pthread_mutex_unlock(&w->lock);
+
+		state = uwifi_obsd_stop_state(w, q, &err);
+		if (state != 0) {
+			uwifi_obsd_qretire(w, q, 0, err);
+			continue;
+		}
+		actual = 0;
+		if ((q->addr & LIBUSB_ENDPOINT_DIR_MASK) ==
+		    LIBUSB_ENDPOINT_IN) {
+			err = uwifi_obsd_worker_in(w, q, &actual);
+		} else if (q->type == USB_ENDPOINT_XFER_BULK ||
+		    q->type == USB_ENDPOINT_XFER_INT) {
+			err = uwifi_obsd_worker_out(w, q, &actual);
+		} else {
+			err = -LKPI_USB_BE_ERR_NOTSUPP;
+		}
+		uwifi_obsd_qretire(w, q, err == 0 ? actual : 0, err);
+	}
+
+	/* shutdown: URBs still queued get their one completion */
+	for (;;) {
+		pthread_mutex_lock(&w->lock);
+		q = w->head;
+		if (q != NULL) {
+			w->head = q->next;
+			if (w->head == NULL)
+				w->tail = NULL;
+			w->cur = q;
+		}
+		pthread_mutex_unlock(&w->lock);
+		if (q == NULL)
+			break;
+		uwifi_obsd_qretire(w, q, 0, -LKPI_USB_BE_ERR_SHUTDOWN);
+	}
+	return NULL;
+}
+
+static int
+uwifi_obsd_workers_start(struct uwifi_libusb *usb)
+{
+	int i;
+
+	for (i = 0; i < UWIFI_MAX_EPS; i++) {
+		struct uwifi_libusb_worker *w = &usb->workers[i];
+		struct uwifi_libusb_ep *ep = &usb->ep_ctx[i];
+
+		if (ep->addr == 0 ||
+		    ep->type == USB_ENDPOINT_XFER_CONTROL)
+			continue;
+		memset(w, 0, sizeof(*w));
+		w->usb = usb;
+		w->ep = ep;
+		if (pthread_mutex_init(&w->lock, NULL) != 0)
+			return -LKPI_USB_BE_ERR_NOMEM;
+		if (pthread_cond_init(&w->cond, NULL) != 0) {
+			pthread_mutex_destroy(&w->lock);
+			return -LKPI_USB_BE_ERR_NOMEM;
+		}
+		if (pthread_create(&w->thread, NULL,
+		    uwifi_obsd_worker_thread, w) != 0) {
+			pthread_cond_destroy(&w->cond);
+			pthread_mutex_destroy(&w->lock);
+			return -LKPI_USB_BE_ERR_NOMEM;
+		}
+		w->started = 1;
+		ep->worker = w;
+	}
+	return 0;
+}
+
+/*
+ * Stop and join every endpoint worker.  Called before the event thread stops:
+ * an in-flight transfer is abandoned within one transfer timeout, its URB is
+ * completed with SHUTDOWN (or CANCELLED), and the event thread is still there
+ * to run the completion callbacks.  After this no worker touches usb.
+ */
+static void
+uwifi_obsd_workers_stop(struct uwifi_libusb *usb)
+{
+	int i;
+
+	for (i = 0; i < UWIFI_MAX_EPS; i++) {
+		struct uwifi_libusb_worker *w = &usb->workers[i];
+
+		if (!w->started)
+			continue;
+		pthread_mutex_lock(&w->lock);
+		w->stop = 1;
+		pthread_cond_broadcast(&w->cond);
+		pthread_mutex_unlock(&w->lock);
+	}
+	for (i = 0; i < UWIFI_MAX_EPS; i++) {
+		struct uwifi_libusb_worker *w = &usb->workers[i];
+
+		if (!w->started)
+			continue;
+		pthread_join(w->thread, NULL);
+		w->started = 0;
+		if (w->ep != NULL)
+			w->ep->worker = NULL;
+		if (usb->debug)
+			fprintf(stderr, "[usb] openbsd: ep 0x%02x worker "
+			    "submits=%llu completions=%llu retries=%llu "
+			    "kills=%llu\n",
+			    w->ep != NULL ? w->ep->addr : 0,
+			    (unsigned long long)w->submit_n,
+			    (unsigned long long)w->complete_n,
+			    (unsigned long long)w->retry_n,
+			    (unsigned long long)w->kill_n);
+		pthread_cond_destroy(&w->cond);
+		pthread_mutex_destroy(&w->lock);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* control transfers through the event thread                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The control transfer is synchronous in the engine.  Run it in the calling
+ * thread (the synchronous backend performs it inline) and wait for the event
+ * thread's completion callback; no libusb_control_transfer() helper is used,
+ * so the event thread stays the only event pump.
+ */
+static int
+uwifi_obsd_control_transfer(struct uwifi_libusb *usb,
+    const struct lkpi_usb_setup_packet *setup, void *buffer)
+{
+	uint8_t *ctrl_buf;
+	struct libusb_transfer *xfer;
+	bool is_in, leaked = false;
+	uint64_t t0 = now_us();
+	int rc, status, actual;
+
+	ctrl_buf = calloc(1, LIBUSB_CONTROL_SETUP_SIZE + setup->wLength);
+	if (ctrl_buf == NULL)
+		return -LKPI_USB_BE_ERR_NOMEM;
+	libusb_fill_control_setup(ctrl_buf, setup->bmRequestType,
+	    setup->bRequest, setup->wValue, setup->wIndex, setup->wLength);
+	is_in = (setup->bmRequestType & 0x80) != 0;
+	if (!is_in && setup->wLength != 0)
+		memcpy(ctrl_buf + LIBUSB_CONTROL_SETUP_SIZE, buffer,
+		    setup->wLength);
+	xfer = libusb_alloc_transfer(0);
+	if (xfer == NULL) {
+		free(ctrl_buf);
+		return -LKPI_USB_BE_ERR_NOMEM;
+	}
+	libusb_fill_control_transfer(xfer, usb->dev.handle, ctrl_buf,
+	    uwifi_obsd_wait_complete, NULL, UWIFI_OBSD_CTRL_TIMEOUT_MS);
+	usb->stat_submits++;
+	status = LIBUSB_TRANSFER_COMPLETED;
+	actual = 0;
+	rc = uwifi_obsd_submit_wait(usb, xfer, UWIFI_OBSD_CTRL_TIMEOUT_MS,
+	    &status, &actual, &leaked);
+	if (!leaked)
+		libusb_free_transfer(xfer);
+	if (rc == 0 && status != LIBUSB_TRANSFER_COMPLETED)
+		rc = map_transfer_status((enum libusb_transfer_status)status);
+	if (rc == 0 && is_in && setup->wLength != 0) {
+		/*
+		 * The OpenBSD backend reports the data-stage length only; the
+		 * 8-byte setup packet is not part of actual_length (unlike the
+		 * FreeBSD base libusb used by the branch below).
+		 */
+		if (actual < 0)
+			actual = 0;
+		if (actual < (int)setup->wLength) {
+			rc = -LKPI_USB_BE_ERR_SHORT;
+		} else {
+			memcpy(buffer, ctrl_buf + LIBUSB_CONTROL_SETUP_SIZE,
+			    setup->wLength);
+		}
+	}
+	if (usb->debug)
+		fprintf(stderr, "[usb] openbsd: ctrl bm=%02x req=%02x "
+		    "val=%04x idx=%04x len=%u rc=%d actual=%d %lluus\n",
+		    setup->bmRequestType, setup->bRequest, setup->wValue,
+		    setup->wIndex, (unsigned)setup->wLength, rc, actual,
+		    (unsigned long long)(now_us() - t0));
+	/* the transfer no longer reads ctrl_buf once its completion ran (and a
+	 * leaked wait only keeps the libusb transfer, whose callback does not
+	 * touch the buffer), so the buffer is freed in both cases */
+	free(ctrl_buf);
+	return rc;
+}
+
+/* an async control URB staged by the engine: complete it here, exactly once */
+static int
+uwifi_obsd_control_urb(struct uwifi_libusb *usb, struct lkpi_usb_be_urb *be)
+{
+	const struct lkpi_usb_setup_packet *s = be->setup;
+	int rc;
+
+	rc = uwifi_obsd_control_transfer(usb, s, be->transfer_buffer);
+	be->actual_length = rc == 0 ? s->wLength : 0;
+	be->errorcode = rc;
+	if (be->complete != NULL) {
+		be->complete(be->arg, rc == 0 ? (int)s->wLength : 0);
+		return 0;
+	}
+	return rc;
+}
+
+/* the engine's synchronous bulk/interrupt lane: block in this thread and
+ * report the result, never call complete */
+static int
+uwifi_obsd_sync_urb(struct uwifi_libusb *usb, struct uwifi_libusb_ep *ep,
+    struct lkpi_usb_be_urb *be)
+{
+	struct libusb_transfer *xfer;
+	bool leaked = false;
+	int rc, status, actual;
+
+	xfer = libusb_alloc_transfer(0);
+	if (xfer == NULL)
+		return -LKPI_USB_BE_ERR_NOMEM;
+	if (ep->type == USB_ENDPOINT_XFER_INT) {
+		libusb_fill_interrupt_transfer(xfer, usb->dev.handle, ep->addr,
+		    be->transfer_buffer, (int)be->transfer_buffer_length,
+		    uwifi_obsd_wait_complete, NULL, (int)be->timeout);
+	} else {
+		libusb_fill_bulk_transfer(xfer, usb->dev.handle, ep->addr,
+		    be->transfer_buffer, (int)be->transfer_buffer_length,
+		    uwifi_obsd_wait_complete, NULL, (int)be->timeout);
+	}
+	usb->stat_submits++;
+	status = LIBUSB_TRANSFER_COMPLETED;
+	actual = 0;
+	rc = uwifi_obsd_submit_wait(usb, xfer, (int)be->timeout, &status,
+	    &actual, &leaked);
+	if (!leaked)
+		libusb_free_transfer(xfer);
+	if (rc == 0 && status != LIBUSB_TRANSFER_COMPLETED)
+		rc = map_transfer_status((enum libusb_transfer_status)status);
+	be->actual_length = actual > 0 ? (size_t)actual : 0;
+	be->errorcode = rc;
+	return rc;
+}
+
+/* the backend arm of the engine's submit: OpenBSD never performs the transfer
+ * in the caller for the async lane, it only queues it for the endpoint worker */
+static int
+uwifi_libusb_submit_urb_obsd(struct uwifi_libusb *usb,
+    struct uwifi_libusb_ep *ep, struct lkpi_usb_be_urb *be)
+{
+	struct uwifi_libusb_worker *w;
+	struct uwifi_libusb_qitem *q;
+
+	if (be->setup != NULL && ep->type == USB_ENDPOINT_XFER_CONTROL)
+		return uwifi_obsd_control_urb(usb, be);
+	/* synchronous lane (complete == NULL): block, report the result */
+	if (be->complete == NULL) {
+		if (be->timeout == 0)
+			return -LKPI_USB_BE_ERR_INVAL;
+		return uwifi_obsd_sync_urb(usb, ep, be);
+	}
+	if (be->timeout != 0)
+		return -LKPI_USB_BE_ERR_INVAL;	/* async means timeout 0 */
+
+	/* asynchronous bulk/interrupt lane: enqueue, wake the worker, return */
+	w = ep->worker;
+	if (w == NULL || !w->started)
+		return -LKPI_USB_BE_ERR_NODEV;
+	q = calloc(1, sizeof(*q));
+	if (q == NULL)
+		return -LKPI_USB_BE_ERR_NOMEM;
+	q->be = be;
+	q->buf = be->transfer_buffer;
+	q->len = be->transfer_buffer_length;
+	q->addr = ep->addr;
+	q->type = ep->type;
+	q->refs = 1;
+	pthread_mutex_lock(&w->lock);
+	if (w->stop) {
+		pthread_mutex_unlock(&w->lock);
+		free(q);
+		return -LKPI_USB_BE_ERR_SHUTDOWN;
+	}
+	be->hcpriv = q;
+	be->actual_length = 0;
+	be->errorcode = 0;
+	if (w->tail != NULL)
+		w->tail->next = q;
+	else
+		w->head = q;
+	w->tail = q;
+	pthread_cond_signal(&w->cond);
+	pthread_mutex_unlock(&w->lock);
+	return 0;
+}
+
+/*
+ * Kill has no libusb_cancel_transfer() to call on OpenBSD (NOT_SUPPORTED).
+ * The queue item's cancel flag makes the worker deliver the one completion
+ * itself: queued items are retired on dequeue, an in-flight IN transfer is
+ * retired within one poll slice (200 ms), an in-flight OUT after its one-shot
+ * timeout (1000 ms).  This waits bounded for that delivery so the engine's
+ * kill-quiesce sees the completion it was promised; the URB is not freed here.
+ */
+static int
+uwifi_libusb_kill_urb_obsd(void *ctx, struct lkpi_usb_be_urb *be)
+{
+	struct uwifi_libusb *usb = ctx;
+	struct uwifi_libusb_ep *ep;
+	struct uwifi_libusb_worker *w;
+	struct uwifi_libusb_qitem *q;
+	struct timespec ts;
+	int rc = 0;
+
+	(void)usb;
+	if (be == NULL || be->ep == NULL)
+		return -LKPI_USB_BE_ERR_INVAL;
+	ep = be->ep->hcpriv;
+	if (ep == NULL)
+		return -LKPI_USB_BE_ERR_INVAL;
+	w = ep->worker;
+	if (w == NULL || !w->started)
+		return 0;	/* nothing owned, nothing to cancel */
+
+	pthread_mutex_lock(&w->lock);
+	q = be->hcpriv;
+	if (q == NULL) {
+		/* the worker already delivered the completion; the engine's
+		 * done path owns it now */
+		pthread_mutex_unlock(&w->lock);
+		return 0;
+	}
+	q->refs++;		/* this waiter's reference */
+	q->cancelled = 1;
+	w->kill_n++;
+	pthread_cond_broadcast(&w->cond);
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_sec += (time_t)((UWIFI_OBSD_KILL_WAIT_MS + 999) / 1000);
+	while (!q->retired) {
+		if (pthread_cond_timedwait(&w->cond, &w->lock, &ts) != 0)
+			break;
+	}
+	if (!q->retired) {
+		fprintf(stderr, "[usb] openbsd: kill wait abandoned ep=0x%02x "
+		    "(worker stalled?)\n", q->addr);
+		rc = -LKPI_USB_BE_ERR_TIMEOUT;
+	}
+	pthread_mutex_unlock(&w->lock);
+	uwifi_obsd_qput(w, q);
+	return rc;
+}
+#endif /* __OpenBSD__ */
 
 
 static int
@@ -330,13 +1081,23 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 {
 	struct uwifi_libusb *usb = ctx;
 	struct uwifi_libusb_ep *ep;
-	int rc;
 
 	if (usb == NULL || be == NULL || be->ep == NULL)
 		return -LKPI_USB_BE_ERR_INVAL;
 	ep = be->ep->hcpriv;
 	if (ep == NULL)
 		return -LKPI_USB_BE_ERR_INVAL;
+
+#ifdef __OpenBSD__
+	/*
+	 * The synchronous OpenBSD libusb backend must not run an async transfer
+	 * in the submitting thread (the engine's drain thread would block), so
+	 * the async lane only queues it for the endpoint worker; the control
+	 * and synchronous lanes block in the submitting thread by contract.
+	 */
+	return uwifi_libusb_submit_urb_obsd(usb, ep, be);
+#else
+	int rc;
 
 	/* Control transfers the engine stages through the sync lane; an async
 	 * control URB is served synchronously here (the driver's control path
@@ -448,11 +1209,17 @@ uwifi_libusb_submit_urb(void *ctx, struct lkpi_usb_be_urb *be)
 		}
 	}
 	return 0;
+#endif /* __OpenBSD__ */
 }
 
 static int
 uwifi_libusb_kill_urb(void *ctx, struct lkpi_usb_be_urb *be)
 {
+#ifdef __OpenBSD__
+	/* no libusb_cancel_transfer() on this backend: the endpoint worker
+	 * delivers the cancellation through the queue item's cancel flag */
+	return uwifi_libusb_kill_urb_obsd(ctx, be);
+#else
 	struct uwifi_libusb_xfer *x;
 
 	(void)ctx;
@@ -463,6 +1230,7 @@ uwifi_libusb_kill_urb(void *ctx, struct lkpi_usb_be_urb *be)
 		return 0;	/* nothing owned, nothing to cancel */
 	return libusb_cancel_transfer(x->xfer) == 0 ? 0 :
 	    -LKPI_USB_BE_ERR_NODEV;
+#endif
 }
 
 static int
@@ -470,18 +1238,22 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
     const struct lkpi_usb_setup_packet *setup, void *buffer)
 {
 	struct uwifi_libusb *usb = ctx;
-	struct libusb_transfer *xfer;
-	uint8_t *ctrl_buf;
-	bool is_in;
-	uint64_t t0 = now_us();
-	int actual = 0;
-	int data_actual;
-	int rc;
 
 	(void)port;
 	if (usb == NULL || setup == NULL)
 		return -LKPI_USB_BE_ERR_INVAL;
-#ifndef __FreeBSD__
+#if defined(__OpenBSD__)
+	/*
+	 * The synchronous OpenBSD backend does the transfer inside
+	 * libusb_submit_transfer() in the caller's thread and signals the
+	 * completion for the event thread; run it through that pattern so the
+	 * event thread stays the only libusb event pump (never
+	 * libusb_control_transfer() here).
+	 */
+	return uwifi_obsd_control_transfer(usb, setup, buffer);
+#elif !defined(__FreeBSD__)
+	int rc;
+
 	/* Upstream libusb: the blocking helper is the transport that the
 	 * known-good self-test path used, and it is safe next to the backend's
 	 * event thread. */
@@ -494,6 +1266,14 @@ uwifi_libusb_control_transfer(void *ctx, struct lkpi_usb_be_hubport *port,
 		return -LKPI_USB_BE_ERR_SHORT;
 	return 0;
 #else
+	struct libusb_transfer *xfer;
+	uint8_t *ctrl_buf;
+	bool is_in;
+	uint64_t t0 = now_us();
+	int actual = 0;
+	int data_actual;
+	int rc;
+
 	/*
 	 * The control transfer's buffer is the 8-byte setup followed by the
 	 * data stage.  libusb upstream and FreeBSD base both take that combined
@@ -987,6 +1767,21 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	}
 	usb->event_thread_started = 1;
 	g_uwifi_usb = usb;
+#ifdef __OpenBSD__
+	/*
+	 * Start one worker per non-control endpoint now that the event thread
+	 * can deliver their completion callbacks.  A failure here tears the
+	 * half-open handle down through the normal close sequence (the worker
+	 * stop below stops whatever did start).  Worker threads run until
+	 * uwifi_libusb_close(); the self-test's _exit() path ends the process
+	 * without one.
+	 */
+	if (uwifi_obsd_workers_start(usb) != 0) {
+		snprintf(err, errlen, "cannot start OpenBSD endpoint workers");
+		uwifi_libusb_close(usb);
+		return NULL;
+	}
+#endif
 	return usb;
 }
 
@@ -1001,6 +1796,16 @@ uwifi_libusb_close(struct uwifi_libusb *usb)
 {
 	if (usb == NULL)
 		return;
+#ifdef __OpenBSD__
+	/*
+	 * Stop and join the endpoint workers before the event thread goes away:
+	 * an in-flight transfer gives up within one transfer timeout and every
+	 * queued URB is completed with SHUTDOWN, so the engine is never left
+	 * owning a transfer this backend will not report.  No worker may touch
+	 * usb after this point.
+	 */
+	uwifi_obsd_workers_stop(usb);
+#endif
 	if (usb->event_thread_started) {
 		usb->stop = 1;
 		pthread_join(usb->event_thread, NULL);

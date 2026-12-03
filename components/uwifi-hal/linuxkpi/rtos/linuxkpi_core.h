@@ -120,7 +120,9 @@ typedef uint32_t		__wsum;
 typedef unsigned long		ulong;
 typedef unsigned int		uint;
 typedef int64_t			loff_t;
+#ifndef _SSIZE_T_DEFINED_
 typedef int64_t			ssize_t;	/* sysfs show/store signatures */
+#endif
 typedef int64_t			time64_t;	/* the second count of a timespec64 */
 typedef uint64_t		dma_addr_t;
 typedef unsigned int		gfp_t;
