@@ -86,10 +86,9 @@ The kernel logs `uwifi0: userspace 802.11 bridge, /dev/uwifi` at boot.
 
 ## Verification
 
-The OpenBSD round's evidence and runbook are in
-`runs/20261203-openbsd-wifi-hal/` (private workspace).  O0/O1, the cdev ECHO
-tunnel, WPA2 association, DHCP and ping 20/20 passed 2/2 cold boots; see that
-round's `README.md` and `ADR-013` for the exact gates and deviations.
+The OpenBSD bring-up gates (USB probe and HAL self-test, the cdev ECHO
+tunnel, WPA2 association, DHCP and ping 20/20) passed 2/2 cold boots.  The
+private lab runbook and raw evidence are kept outside this repository.
 
 `make check` (or `tools/check-openbsd-kernel-sync.sh` from the repository
 root) compares `uwifi/` against an `openbsd-src` checkout and checks the
