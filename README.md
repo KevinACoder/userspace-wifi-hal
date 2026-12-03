@@ -43,16 +43,27 @@ development path.  See `docs/GATES.md` for the acceptance gates and
 `kernel/freebsd/if_uwifi/README.md` for build/load instructions.
 
 The RTL8822BU second radio uses the same registry, adapters and kernel bridge;
-only the registry row, the chip's build objects and its firmware are new.  Its
-2.4 GHz station gates passed 2/2 cold boots on both the Linux development path
-and the FreeBSD product path (self-test, WPA2, DHCP and ping).  The
-RTL8821CU regression gate in `docs/GATES.md` is defined but not yet run; until
-it is, adding the second radio is not claimed to leave the first radio's
-behaviour unchanged.
+only the registry row, the chip's build objects and its firmware are new.
 
-The radio is dual-band and the FreeBSD path uses both bands.  The bridge
-advertises the 2.4 GHz channels and the non-DFS 5 GHz channels (11a / 11na,
-20 MHz); the frame tunnel derives a band and channel number from the
+Station support status:
+
+- **RTL8821CU** — first radio.  Station mode is functional on the FreeBSD
+  product path and on the Linux development path; the 5 GHz, access-point and
+  monitor evidence below is from this radio.
+- **RTL8822BU** — second radio.  Station mode was measured on the Linux
+  development path and on the FreeBSD product path, 2.4 GHz only, 2/2 cold
+  boots each (self-test, WPA2, DHCP, ping 20/20).  The FreeBSD bridge
+  advertises one spatial stream, so the radio runs 1SS there.  The HAL handles
+  the chip's one-time USB3 persona switch during probe; the imported driver is
+  unchanged.  5 GHz, 40/80 MHz, VHT and A-MPDU transmit were not measured for
+  this radio and are not claimed.
+- **RTL8821CU regression.**  The regression gate for the second-radio change
+  is defined in `docs/GATES.md` and has not been run yet.  Until it is, this
+  change is not claimed to leave the first radio's behaviour unchanged.
+
+The RTL8821CU radio is dual-band and the FreeBSD path uses both bands.  The
+bridge advertises the 2.4 GHz channels and the non-DFS 5 GHz channels
+(11a / 11na, 20 MHz); the frame tunnel derives a band and channel number from the
 frequency the interface selects, and the station's legacy rate bitmap is
 filled for both band index spaces (the 5 GHz band's bitrates start at
 6 Mbit/s).  Measured on the board: WPA2 association, DHCP and ping on a
@@ -76,20 +87,28 @@ are not part of it.
 
 ## Throughput
 
-Report-only measurements on the development bench: one RTL8821CU adapter,
-one 1T1R stream at 20 MHz, WPA2, one 2.4 GHz access point and one 5 GHz access
-point.  No throughput gate is defined in `docs/GATES.md`; the numbers are
-quoted with their conditions so they can be compared.
+Report-only measurements on the development bench for two radios.  The
+RTL8821CU rows use one 1T1R stream at 20 MHz; the RTL8822BU rows use the
+radio's own capabilities (2.4 GHz, 20 MHz; 1SS on the FreeBSD bridge).  All
+loads are WPA2 and the access point is a separate lab host.  No throughput
+gate is defined in `docs/GATES.md`; the numbers are quoted with their
+conditions so they can be compared.
 
-| Path | Direction | Load | Median |
-|---|---|---|---|
-| FreeBSD kernel bridge (`net80211` + `if_uwifi` + HAL), 2.4 GHz | board to AP | `iperf3` TCP, 30 s, one stream | **16.7 / 17.2 Mbit/s** (two cold boots, three runs each) |
-| FreeBSD kernel bridge (`net80211` + `if_uwifi` + HAL), 5 GHz | board to AP | `iperf3` TCP, 30 s, one stream | **18.5 / 18.9 Mbit/s** (two cold boots, two runs each, channel 36) |
-| FreeBSD user-space HAL (frame harness, no kernel bridge) | AP to board | 20 MiB TCP fetch | 18.6 Mbit/s |
-| Linux user-space HAL (same HAL, hwsim adapter) | AP to board | 20 MiB TCP fetch | 16.8 Mbit/s |
-| Linux in-kernel `rtw88` (reference only, not built here) | AP to board | 20 MiB TCP fetch | 43.6 Mbit/s |
+| Radio | Path | Direction | Load | Result |
+|---|---|---|---|---|
+| RTL8821CU | FreeBSD kernel bridge (`net80211` + `if_uwifi` + HAL), 2.4 GHz | board to AP | `iperf3` TCP, 30 s, one stream | **16.7 / 17.2 Mbit/s** (two cold boots, three runs each) |
+| RTL8821CU | FreeBSD kernel bridge, 5 GHz | board to AP | `iperf3` TCP, 30 s, one stream | **18.5 / 18.9 Mbit/s** (two cold boots, two runs each, channel 36) |
+| RTL8821CU | FreeBSD user-space HAL (frame harness, no kernel bridge) | AP to board | 20 MiB TCP fetch | 18.6 Mbit/s |
+| RTL8821CU | Linux user-space HAL (same HAL, hwsim adapter) | AP to board | 20 MiB TCP fetch | 16.8 Mbit/s |
+| RTL8821CU | Linux in-kernel `rtw88` (reference only, not part of this HAL) | AP to board | 20 MiB TCP fetch | 43.6 Mbit/s |
+| RTL8822BU | FreeBSD kernel bridge, 2.4 GHz | board to AP | `iperf3` TCP, 20 s, one window | **18.1–18.7 Mbit/s** (two cold boots) |
+| RTL8822BU | FreeBSD kernel bridge, 2.4 GHz | AP to board | `iperf3` TCP `-R`, 20 s, one window | **23.8–24.5 Mbit/s** (two cold boots) |
+| RTL8822BU | Linux user-space HAL (hwsim adapter) | board to AP | `iperf3` TCP, 20 s, one window | **4.2–5.3 Mbit/s** (two cold boots) |
+| RTL8822BU | Linux user-space HAL (hwsim adapter) | AP to board | `iperf3` TCP `-R`, 20 s, one window | **31.4–34.8 Mbit/s** (two cold boots) |
+| RTL8822BU | Linux in-kernel `rtw88` (reference only, not part of this HAL) | board to AP | `iperf3` TCP, 20 s, one window | **93.9–96.8 Mbit/s** (two cold boots) |
+| RTL8822BU | Linux in-kernel `rtw88` (reference only, not part of this HAL) | AP to board | `iperf3` TCP `-R`, 20 s, one window | **74.5–84.2 Mbit/s** (two cold boots) |
 
-How the rows were measured, same adapter and AP for all of them:
+How the RTL8821CU rows were measured, same adapter and AP for all of them:
 
 - integrated path: `iperf3 -s` on the AP host, `iperf3 -c <ap-address> -t 30`
   on the board; three runs per cold boot, median of the three, two cold boots.
@@ -101,23 +120,40 @@ How the rows were measured, same adapter and AP for all of them:
 - user-space rows: a 20 MiB file served over HTTP from the AP host and
   downloaded on the board (wall-clock timed on the board), three runs, median.
 
-The first row is the integrated product path; the other three bound what this
-design can reach.  Read them as two questions:
+How the RTL8822BU rows were measured:
+
+- integrated path: one 20 s `iperf3` window per direction per cold boot, two
+  cold boots, 2.4 GHz, WPA2, no debug tracing enabled in the window; the
+  board-to-AP and AP-to-board numbers are from the same HAL build.
+- the FreeBSD bridge advertises one spatial stream, so the integrated
+  RTL8822BU rows are 1SS; the in-kernel reference runs through mac80211's normal
+  aggregation and rate control and is not a like-for-like comparison.
+- the Linux user-space rows cross the hwsim medium; their transmit direction
+  is slower than the FreeBSD bridge's on this design and is quoted as
+  measured, not as a capability limit.
+
+The first row is the integrated product path; the user-space rows bound what
+this design can reach.  Read them as two questions:
 
 - **FreeBSD against Linux, same userspace design and the same download
-  load.** 18.6 against 16.8 Mbit/s: the FreeBSD port is not slower, and both
-  are bounded by the same userspace pipeline.  The integrated product path
-  measures 16.7-17.2 Mbit/s in the opposite direction, the same order of
-  magnitude.  (The rows use different directions, so subtract nothing - the
-  comparison is the userspace design, not the direction.)
-- **Userspace against the in-kernel driver.** The 2.6x gap is the aggregation:
-  the kernel runs A-MPDU (about 0.006 ACK per data frame) while the userspace
-  path sends one MPDU per frame with one hardware ACK (about 0.53 per frame).
-  The remaining limit is the USB transfer model: one frame per bulk-out
-  transfer, about 0.78 ms per transfer round trip, measured with the built-in
-  transmit timeline (`UWIFI_TX_LAT=1`).  Aggregating several frames into one
-  transfer (`usb_tx_agg_desc_num` is 3 for this chip) is the next lever and is
-  not implemented yet.
+  load.** 18.6 against 16.8 Mbit/s on the RTL8821CU: the FreeBSD port is not
+  slower, and both are bounded by the same userspace pipeline.  The integrated
+  product path measures 16.7-17.2 Mbit/s in the opposite direction, the same
+  order of magnitude.  (The rows use different directions, so subtract
+  nothing - the comparison is the userspace design, not the direction.)
+- **Userspace against the in-kernel driver.** On the RTL8821CU the 2.6x gap
+  is the aggregation: the kernel runs A-MPDU (about 0.006 ACK per data frame)
+  while the userspace path sends one MPDU per frame with one hardware ACK
+  (about 0.53 per frame).  The remaining limit is the USB transfer model: one
+  frame per bulk-out transfer, about 0.78 ms per transfer round trip,
+  measured with the built-in transmit timeline (`UWIFI_TX_LAT=1`).
+  Aggregating several frames into one transfer (`usb_tx_agg_desc_num` is 3 for
+  this chip) is the next lever and is not implemented yet.  The RTL8822BU
+  integrated numbers land in the same range as the RTL8821CU's (18.1-18.7
+  against 16.7-17.2 board to AP), which is consistent with (but does not prove) the
+  userspace transmit pipeline being the bound rather than the radio; the in-kernel
+  reference is much higher (93.9-96.8) because it is not limited by that
+  pipeline.
 
 One change belongs in this record: data frames no longer ask the firmware for a
 per-frame transmit status.  Over USB that status arrives as a separate C2H
