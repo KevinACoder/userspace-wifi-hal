@@ -14,6 +14,7 @@
 | FreeBSD net80211 | BSD-2-Clause | external kernel dependency of the FreeBSD adapter |
 | FreeBSD netlink / generic netlink | BSD-2-Clause | external kernel dependency of the FreeBSD adapter |
 | RTL8821C firmware | Realtek binary redistribution notice | `firmware/` |
+| RTL8822B firmware | Realtek binary redistribution notice | `firmware/` |
 | Linux `mac80211_hwsim` adapter | GPL-2.0; **development-only directory** | `adapters/linux/hwsim/` |
 | Linux kernel mac80211 | GPL-2.0 | development bench only; never shipped in a product image |
 

@@ -19,9 +19,19 @@ Two stack adapters share one HAL:
   and unmodified.  This is the product path and contains no GPL code and no
   LinuxKPI.
 
-Target hardware for the first port: Realtek RTL8821CU (`0bda:c820`), 1T1R
-802.11ac, USB 2.0.  The chip knowledge comes from the dual-licensed Linux
-`rtw88` driver; the userspace OS layer is first-party BSD-3.
+Target hardware: Realtek USB SoftMAC radios driven by the dual-licensed Linux
+`rtw88` code; the userspace OS layer is first-party BSD-3.
+
+| Radio | USB ID | Firmware | Notes |
+|---|---|---|---|
+| RTL8821CU | `0bda:c820` | `rtw8821c_fw.bin` | 1T1R 802.11ac, USB 2.0; may enumerate as a ZeroCD device (`0bda:1a2b`) first |
+| RTL8822BU | `0bda:b82c` | `rtw8822b_fw.bin` | 2T2R 802.11ac, USB 2.0; Wi-Fi + Bluetooth combo, the HAL claims only the Wi-Fi interface (2) |
+
+The chip registry (`components/uwifi-hal/port/posix/include/uwifi/chip.h`) is
+the only place a radio is added.  The applications select it with `--chip
+<name>` or let it auto-detect the attached radio (`--list-chips` prints the
+table); the wireless stack adapters and the kernel side are chip-independent.
+One radio is used at a time; concurrent multi-radio is not a goal.
 
 ## Status
 
@@ -31,6 +41,14 @@ association, DHCP and a ping data path have passed repeated clean boots on
 RK3568.  The Linux `mac80211_hwsim` adapter remains the hardware-independent
 development path.  See `docs/GATES.md` for the acceptance gates and
 `kernel/freebsd/if_uwifi/README.md` for build/load instructions.
+
+The RTL8822BU second radio uses the same registry, adapters and kernel bridge;
+only the registry row, the chip's build objects and its firmware are new.  Its
+2.4 GHz station gates passed 2/2 cold boots on both the Linux development path
+and the FreeBSD product path (self-test, WPA2, DHCP and ping).  The
+RTL8821CU regression gate in `docs/GATES.md` is defined but not yet run; until
+it is, adding the second radio is not claimed to leave the first radio's
+behaviour unchanged.
 
 The radio is dual-band and the FreeBSD path uses both bands.  The bridge
 advertises the 2.4 GHz channels and the non-DFS 5 GHz channels (11a / 11na,

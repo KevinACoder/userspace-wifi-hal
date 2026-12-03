@@ -22,6 +22,7 @@ HOST_DIR	:= build/host
 BUILD_DIR	:= build
 HAL_DIR		:= $(BUILD_DIR)/hal
 STACK_OPS_TEST	:= $(HOST_DIR)/test_stack_ops
+CHIP_REGISTRY_TEST := $(HOST_DIR)/test_chip_registry
 HAL_BIN		:= $(HAL_DIR)/uwifi-hald
 HWSIM_BIN	:= $(BUILD_DIR)/hwsim/uwifi-hwsim
 
@@ -46,9 +47,10 @@ USB_LIBS	:= $(shell pkg-config --libs libusb-1.0 2>/dev/null || echo -lusb-1.0)
 
 HAL_CPPFLAGS	:= -I$(LK) -I$(LK)/include -I$(LK)/usb -I$(LK)/skbuff \
 		   -I$(PORT)/include -I$(RTW) -I$(APPDIR) $(USB_CFLAGS)
-HAL_CFLAGS	:= -std=gnu11 -O2 -g -include errno.h \
+HAL_CFLAGS	:= -std=gnu11 -O2 -g -include errno.h -include stdlib.h \
 		   -DLKPI_ABS_PLATFORM_PROVIDED -D_POSIX_C_SOURCE=200809L \
-		   -DCONFIG_RTW88_8821C -DCONFIG_RTW88_USB -DCONFIG_RTW88_CORE \
+		   -DCONFIG_RTW88_8821C -DCONFIG_RTW88_8822B \
+		   -DCONFIG_RTW88_USB -DCONFIG_RTW88_CORE \
 		   -DCONFIG_LKPI_SKB_POOL_NUM=256 \
 		   -DCONFIG_LKPI_SKB_DATA_POOL_NUM=128 \
 		   -DCONFIG_LKPI_SKB_HEAP_HDR_MAX=128 \
@@ -75,11 +77,12 @@ LK_SRCS := \
 PORT_SRCS := \
 	$(PORT)/cmsis2.c \
 	$(PORT)/random.c \
-	$(PORT)/usb_libusb.c
+	$(PORT)/usb_libusb.c \
+	$(PORT)/uwifi_chip.c
 
-# The 8821CU/USB subset of the imported driver.  The other chip backends are
-# imported but not built; the core files they need are linked only through the
-# chip table of the 8821C build.
+# The two USB chip back ends this port builds (8821C/8821CU and 8822B/8822BU).
+# The other imported chip back ends stay unbuilt; the core files they need are
+# linked only through the registry entries in port/posix/uwifi_chip.c.
 RTW_SRCS := \
 	$(RTW)/main.c \
 	$(RTW)/mac80211.c \
@@ -100,7 +103,10 @@ RTW_SRCS := \
 	$(RTW)/usb.c \
 	$(RTW)/rtw8821c.c \
 	$(RTW)/rtw8821c_table.c \
-	$(RTW)/rtw8821cu.c
+	$(RTW)/rtw8821cu.c \
+	$(RTW)/rtw8822b.c \
+	$(RTW)/rtw8822b_table.c \
+	$(RTW)/rtw8822bu.c
 
 HAL_CORE_SRCS := $(LK_SRCS) $(PORT_SRCS) $(RTW_SRCS)
 HAL_SRCS := $(HAL_CORE_SRCS) $(APPDIR)/main.c
@@ -141,19 +147,33 @@ MOCK_CFLAGS	:= $(HAL_CFLAGS) $(FREEBSD_TARGET) --sysroot=$(FREEBSD_SYSROOT) \
 		   -include unistd.h -include time.h
 
 .PHONY: all host hal bsd-only check-license check-public-language clean \
-	linux-aarch64 linux-hwsim freebsd-aarch64 mock-freebsd
+	linux-aarch64 linux-hwsim linux-hwsim-aarch64 freebsd-aarch64 \
+	mock-freebsd
 
 all: host
 
-host: $(STACK_OPS_TEST)
+host: $(STACK_OPS_TEST) $(CHIP_REGISTRY_TEST)
 	@echo "== stack_ops contract vectors =="
 	@$(STACK_OPS_TEST)
+	@echo "== chip registry contract test =="
+	@$(CHIP_REGISTRY_TEST)
 
 $(STACK_OPS_TEST): tests/host/stack_ops/test_stack_ops.c \
 		components/uwifi-port/include/uwifi/types.h \
 		components/uwifi-port/include/uwifi/stack.h
 	@mkdir -p $(HOST_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $<
+
+# No driver, LinuxKPI or libusb: UWIFI_CHIP_TEST compiles the table and the
+# name lookup only, so the registry contract is testable on any host.
+$(CHIP_REGISTRY_TEST): tests/host/chip_registry/test_chip_registry.c \
+		components/uwifi-hal/port/posix/uwifi_chip.c \
+		components/uwifi-hal/port/posix/include/uwifi/chip.h
+	@mkdir -p $(HOST_DIR)
+	$(CC) $(CPPFLAGS) -DUWIFI_CHIP_TEST \
+		-Icomponents/uwifi-hal/port/posix/include $(CFLAGS) \
+		-o $@ tests/host/chip_registry/test_chip_registry.c \
+		components/uwifi-hal/port/posix/uwifi_chip.c
 
 hal: $(HAL_BIN)
 
@@ -182,12 +202,22 @@ check-public-language:
 clean:
 	rm -rf build
 
-# Cross targets: the same sources with a cross compiler.  A cross libusb is
-# supplied by the caller (CROSS_SYSROOT + pkg-config, or USB_CFLAGS/USB_LIBS).
+# Cross targets: the same sources with a cross compiler and a static cross
+# libusb supplied by the caller.  Build output goes to build/aarch64/ so the
+# host targets in build/ are never mixed with aarch64 objects.
+CROSS_CC	?= aarch64-linux-gnu-gcc
+CROSS_USB_CFLAGS ?=
+CROSS_USB_LIBS	?=
+AARCH64_BUILD	:= build/aarch64
+
 linux-aarch64:
-	@echo "use: make hal CC=$(CROSS_COMPILE)gcc \\" >&2
-	@echo "  USB_CFLAGS='...' USB_LIBS='...'   # cross libusb for aarch64" >&2
-	@exit 1
+	$(MAKE) hal CC='$(CROSS_CC) -static' BUILD_DIR=$(AARCH64_BUILD) \
+		USB_CFLAGS='$(CROSS_USB_CFLAGS)' USB_LIBS='$(CROSS_USB_LIBS)'
+
+linux-hwsim-aarch64:
+	$(MAKE) linux-hwsim CC='$(CROSS_CC) -static' \
+		BUILD_DIR=$(AARCH64_BUILD) \
+		USB_CFLAGS='$(CROSS_USB_CFLAGS)' USB_LIBS='$(CROSS_USB_LIBS)'
 
 linux-hwsim: $(HWSIM_BIN)
 

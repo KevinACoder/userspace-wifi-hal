@@ -10,6 +10,14 @@ repository.
 - RTL8821CU USB adapter (`0bda:c820`), 1T1R 802.11ac.  It may enumerate first
   as a ZeroCD mass-storage device (`0bda:1a2b`); the HAL's USB port performs
   the persona switch.
+- RTL8822BU USB adapter (`0bda:b82c`), 2T2R 802.11ac, USB 2.0.  It is a
+  Wi-Fi + Bluetooth combo: the Wi-Fi function is interface 2 (class 0xff,
+  bulk `0x84` in, bulk `0x05/0x06/0x08` out, interrupt `0x87`), while
+  interfaces 0/1 are the Bluetooth side and are never claimed by this HAL.
+  This adapter has no ZeroCD persona.
+- Attach the RTL8822BU to the XHCI host port on this bench.  The panel's
+  EHCI hub path fails port reset for reasons outside the adapter; that is a
+  bench fault, not a radio gate, and the HAL does not work around it.
 - A separate host runs the test AP and DHCP server.  It is an access point,
   **not** a development host: the HAL is never compiled or run there, and its
   AP configuration is not used as a build target.
@@ -17,18 +25,25 @@ repository.
 ## Linux development environment
 
 The board runs a normal Linux userland from SATA (Debian is the reference) with
-a lab kernel built from the mainline tree.  Build the lab kernel with:
+a lab kernel built from the mainline tree.  Two configurations are used:
 
 ```
+# in-kernel ground truth (only for the reference station run; not the HAL)
+CONFIG_RTW88=y
+CONFIG_RTW88_CORE=y
+CONFIG_RTW88_USB=y
+CONFIG_RTW88_8822BU=y
+
+# userspace HAL: the kernel must not claim the radio
 CONFIG_MAC80211=y
 CONFIG_CFG80211=y
 CONFIG_MAC80211_HWSIM=y
 CONFIG_RTW88=n
 ```
 
-`CONFIG_RTW88=n` is required: the chip belongs to the userspace HAL, and the
-kernel must not claim it.  Keep SATA, GMAC and USB support.  This lab kernel is
-a bench artifact; the product image is not changed.
+`CONFIG_RTW88=n` is required for the HAL: the chip belongs to the userspace
+HAL, and the kernel must not claim it.  Keep SATA, GMAC and USB support.  This
+lab kernel is a bench artifact; the product image is not changed.
 
 Userland packages for the bench:
 
@@ -63,8 +78,17 @@ dmesg | grep -iE 'rtw88|hwsim'
 ## Running the HAL
 
 The HAL and `uwifi-hald` are built in this repository (see the top-level
-`Makefile` once the port target lands) and copied to the board.  The HAL opens
-the adapter through libusb; the kernel's `mac80211_hwsim` provides the radio.
+`Makefile`) and copied to the board.  The HAL opens the adapter through
+libusb; the kernel's `mac80211_hwsim` provides the radio.
+
+Radio selection is a registry table, not a compile-time choice:
+
+```
+uwifi-hald --list-chips                     # supported radios and firmware
+uwifi-hald --self-test --fw-dir /tmp        # auto-detect the attached radio
+uwifi-hald --self-test --fw-dir /tmp --chip rtl8822bu
+uwifi-hwsim --fw-dir /tmp [--chip rtl8822bu]
+```
 
 Keep the board's serial console as the evidence source; a gate is not passed
 until its commands and raw output are captured.

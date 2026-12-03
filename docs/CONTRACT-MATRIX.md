@@ -62,8 +62,9 @@ mac80211 → 驱动），三列是 vif 类型：
 | genl 协议 | ✅ v4 | 新 TX flag `AMPDU`、attr `TID`、事件 `BA/APCFG/AP_STOP/BEACON`、命令 `BA_START` |
 | 版本校验 | ✅ | 内核 `uwifi_genl_attach` 比对 `genlmsghdr.version`，不匹配 `EPROTO` 拒绝（netlink 核心不做这层检查） |
 | op census | ✅ | `lkpi80211_ops_census_dump()`，SIGUSR1/退出打印 |
-| 主机侧契约测试 | ❌ | 计划里的 `tests/host/shim_semantics`（txq 顺序/BA 阶梯/beacon 模板/版本拒绝）**尚未写**；当前只有 `stack_ops` 向量 |
-| `docs/GATES.md` 新门登记 | 🟡 | CONTRACT-1/AP-10/AP-11/MON-5G 已在当前版本 run README §2 登记；仓库 GATES.md 待补 |
+| 芯片维度 | ✅ | 矩阵按角色定义，与芯片正交：USB ID/固件/`hw_spec` 由 `port/posix/uwifi_chip.c` 的 registry 选择，驱动 .ops 契约不随芯片变化。加芯片只加 registry 行、构建对象与固件；`REG-8821CU` 门负责证明第一颗芯片行为不变 |
+| 主机侧契约测试 | ❌ | 计划里的 `tests/host/shim_semantics`（txq 顺序/BA 阶梯/beacon 模板/版本拒绝）**尚未写**；当前有 `stack_ops` 向量与 `chip_registry` 表测试 |
+| `docs/GATES.md` 新门登记 | 🟡 | CONTRACT-1/AP-10/AP-11/MON-5G 已在当前版本 run README §2 登记；仓库 GATES.md 待补（第二 radio 门已登记） |
 
 ## 4.1 已知观察（2026-12-02 板端 boot 1）
 

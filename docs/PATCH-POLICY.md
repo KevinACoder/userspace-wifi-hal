@@ -7,6 +7,7 @@
 | `rtw88` driver | Linux mainline `drivers/net/wireless/realtek/rtw88` | `b98a1dfd4661670b9e16d9c74da43e0389ef7e62` (v7.3-rc2) | `GPL-2.0 OR BSD-3-Clause`, BSD-3 option | verbatim; SPDX headers preserved; no semantic edits |
 | LinuxKPI-compatible driver layer | first-party freewificam component | recorded in `PROVENANCE.md` | BSD-3-Clause (one Apache-2.0 lineage header) | imported headers and generic core; RTOS/CherryUSB backend not imported |
 | RTL8821C firmware | Realtek / linux-firmware | sha256 in `firmware/README.md` | Realtek binary redistribution notice | redistributed with notice; never reverse-engineered |
+| RTL8822B firmware | Realtek / linux-firmware | sha256 in `firmware/README.md` | Realtek binary redistribution notice | redistributed with notice; never reverse-engineered |
 | FreeBSD net80211 and netlink | FreeBSD source tree | `61c70dc16a79efcb9db732d37706cd311f555d9a` | BSD-2-Clause | external kernel dependency; not vendored |
 
 ## Rules

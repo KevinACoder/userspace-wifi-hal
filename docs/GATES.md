@@ -197,3 +197,32 @@ here (commands, raw log, image/binary sha256, boot id/environment).
 - `MON-5G`: the monitor gate's evidence, repeated on channel 36.  2/2.
 - Negative: an old-protocol daemon against the new module (and the reverse)
   must fail to attach and print the protocol mismatch.
+
+## Second radio gates (RTL8822BU)
+
+Pre-registered before the second-radio adaptation run.  The gates above stay
+as written; this section adds the RTL8822BU (`0bda:b82c`) to the matrix as a
+supported model, one radio at a time.  The RTL8821CU path is unchanged and
+its gates stay in force.  Scope: station mode, 2.4 GHz only; the access-point,
+5 GHz and monitor gates are not part of this set.
+
+- `HAL-2B` (self-test, Linux and FreeBSD): the HAL enumerates the RTL8822BU
+  (Wi-Fi interface class 0xff), loads the `rtw8822b` firmware and reports its
+  version, reads a non-zero efuse MAC equal to the MAC that the Linux
+  in-kernel `rtw88_8822bu` driver reports for the same adapter, and reports
+  HAL ready with `rtw_usb_probe rc=0`; on the userspace-HAL platform the
+  kernel has no driver bound to the radio.  Two process repetitions per cold
+  boot; 2/2 cold boots per platform.
+- `RADIO-L-2B` (Linux development path): the HAL plus the hwsim adapter create
+  a kernel wlan interface; `iw scan` reports the test access point; WPA2
+  reaches COMPLETED; DHCP assigns an address; ping to the access point is
+  20/20.  2/2 cold boots.
+- `RADIO-B-2B` (FreeBSD product path): `if_uwifi` attach, station vap up,
+  WPA2 association, DHCP, ping 20/20, no kernel panic, no HAL double free and
+  no USB `-110`.  2/2 cold boots.
+- `REG-8821CU` (regression): the RTL8821CU Linux development radio gate and
+  the FreeBSD radio gate both pass 2/2 cold boots on the same HAL/daemon
+  binaries as the RTL8822BU run.  Adding a registry entry must not change the
+  first radio's behaviour.
+- Throughput on all three paths is reported, not gated.  No debug tracing
+  environment may be enabled during a throughput window.

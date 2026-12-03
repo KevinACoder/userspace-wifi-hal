@@ -894,7 +894,19 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 		free(usb);
 		return NULL;
 	}
-	if (libusb_find(usb->dev.libusb, UWIFI_WIFI_VID, pid, &ldev) != 0) {
+	if (libusb_find(usb->dev.libusb, vid, pid, &ldev) != 0) {
+		/*
+		 * The ZeroCD persona belongs to the 8821CU only.  For any other
+		 * radio the absent PID means "not attached"; do not run the
+		 * eject and do not wait for a re-enumeration that cannot come.
+		 */
+		if (vid != UWIFI_WIFI_VID || pid != UWIFI_WIFI_PID) {
+			snprintf(err, errlen, "device %04x:%04x not found",
+			    vid, pid);
+			libusb_exit(usb->dev.libusb);
+			free(usb);
+			return NULL;
+		}
 		rc = zerocd_switch(usb->dev.libusb);
 		if (rc != 0) {
 			snprintf(err, errlen,
@@ -905,7 +917,7 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 			return NULL;
 		}
 		for (i = 0; i < 20; i++) {
-			if (libusb_find(usb->dev.libusb, UWIFI_WIFI_VID, pid,
+			if (libusb_find(usb->dev.libusb, vid, pid,
 			    &ldev) == 0)
 				break;
 			uwifi_sleep_ms(150);

@@ -3,7 +3,7 @@
  * uwifi-hald daemon mode: the FreeBSD product path.
  *
  * The kernel if_uwifi net80211 driver tunnels MPDUs over the "uwifi" generic
- * netlink family; this process owns the real RTL8821CU through the userspace
+ * netlink family; this process owns the selected radio through the userspace
  * HAL (rtw88 + libusb) and implements lkpi80211_bridge_ops on top of that
  * tunnel.  net80211 keeps scan, association, rate control and the WPA2 state
  * machine; the HAL only carries MPDUs and reports what the radio did.
@@ -29,13 +29,8 @@
 #include "lkpi_txlat.h"
 #include "uwifi_genl_bridge.h"
 
-struct uwifi_libusb;
-struct uwifi_libusb *uwifi_libusb_open(uint16_t vid, uint16_t pid,
-    char *err, size_t errlen);
-struct usb_interface *uwifi_libusb_interface(struct uwifi_libusb *usb);
-void uwifi_libusb_close(struct uwifi_libusb *usb);
-
-extern const struct rtw_chip_info rtw8821c_hw_spec;
+#include "uwifi/chip.h"
+#include "uwifi/usb_libusb.h"
 
 static volatile sig_atomic_t g_stop;
 static volatile sig_atomic_t g_stats;
@@ -59,81 +54,32 @@ daemon_stats_signal(int sig)
 	g_stats = 1;
 }
 
-static int
-load_fw(const char *dir)
-{
-	char path[512];
-	FILE *f;
-	long len;
-	uint8_t *buf;
-	int rc;
-
-	snprintf(path, sizeof(path), "%s/rtw8821c_fw.bin", dir);
-	f = fopen(path, "rb");
-	if (f == NULL) {
-		fprintf(stderr, "firmware not found: %s\n", path);
-		return (-1);
-	}
-	fseek(f, 0, SEEK_END);
-	len = ftell(f);
-	rewind(f);
-	if (len <= 0) {
-		fclose(f);
-		return (-1);
-	}
-	buf = malloc((size_t)len);
-	if (buf == NULL || fread(buf, 1, (size_t)len, f) != (size_t)len) {
-		fclose(f);
-		free(buf);
-		return (-1);
-	}
-	fclose(f);
-	rc = lkpi_fw_register("rtw88/rtw8821c_fw.bin", buf, (size_t)len);
-	if (rc == 0)
-		rc = lkpi_fw_register("rtw8821c_fw.bin", buf, (size_t)len);
-	if (rc != 0)
-		free(buf);
-	else
-		fprintf(stderr, "firmware: %s (%ld bytes)\n", path, len);
-	return (rc);
-}
+/* ------------------------------------------------------------------ */
+/* daemon entry                                                        */
+/* ------------------------------------------------------------------ */
 
 int
-uwifi_daemon_run(const char *fw_dir)
+uwifi_daemon_run(const char *fw_dir, const char *chip_name)
 {
-	struct uwifi_libusb *usb;
-	struct usb_interface *intf;
-	struct ieee80211_hw *hw;
-	struct usb_device_id id;
+	struct uwifi_libusb *usb = NULL;
+	const struct uwifi_chip *chip = NULL;
+	struct usb_interface *intf = NULL;
+	struct ieee80211_hw *hw = NULL;
 	char err[256];
-	int rc;
 
-	if (load_fw(fw_dir) != 0)
+	if (uwifi_chip_open(chip_name, &usb, &chip, err, sizeof(err)) != 0) {
+		fprintf(stderr, "usb: %s\n", err);
 		return (1);
+	}
 	signal(SIGINT, daemon_signal);
 	signal(SIGTERM, daemon_signal);
 	signal(SIGUSR1, daemon_stats_signal);
 	uwifi_genl_bridge_register();
-	usb = uwifi_libusb_open(0x0bda, 0xc820, err, sizeof(err));
-	if (usb == NULL) {
-		fprintf(stderr, "usb: %s\n", err);
-		return (1);
-	}
-	intf = uwifi_libusb_interface(usb);
-	memset(&id, 0, sizeof(id));
-	id.idVendor = 0x0bda;
-	id.idProduct = 0xc820;
-	id.driver_info = (kernel_ulong_t)&rtw8821c_hw_spec;
-	rc = rtw_usb_probe(intf, &id);
-	fprintf(stderr, "rtw_usb_probe: rc=%d\n", rc);
-	if (rc != 0) {
-		uwifi_libusb_close(usb);
-		return (1);
-	}
-	hw = usb_get_intfdata(intf);
-	if (hw == NULL) {
-		fprintf(stderr, "uwifi-hald: driver did not publish hw\n");
-		uwifi_libusb_close(usb);
+	if (uwifi_chip_probe(chip, fw_dir, &usb, &intf, &hw, err,
+	    sizeof(err)) != 0) {
+		fprintf(stderr, "radio: %s\n", err);
+		if (usb != NULL)
+			uwifi_libusb_close(usb);
 		return (1);
 	}
 	/*

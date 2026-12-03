@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * uwifi-hwsim -- the RTL8821CU HAL as a Linux mac80211_hwsim radio.
+ * uwifi-hwsim -- the HAL as a Linux mac80211_hwsim radio.
  *
  * Development-only (GPL-2.0): combines the BSD-3 HAL/port with this Linux
  * adapter.  The kernel's mac80211 stack does scan, association, WPA2 and
@@ -33,14 +33,9 @@
 #include "main.h"
 #include "usb.h"
 
-struct uwifi_libusb;
+#include "uwifi/chip.h"
+#include "uwifi/usb_libusb.h"
 
-struct uwifi_libusb *uwifi_libusb_open(uint16_t vid, uint16_t pid,
-    char *err, size_t errlen);
-struct usb_interface *uwifi_libusb_interface(struct uwifi_libusb *usb);
-void uwifi_libusb_close(struct uwifi_libusb *usb);
-
-extern const struct rtw_chip_info rtw8821c_hw_spec;
 /* Port diagnostics (rtw88 main.c/tx.c): the same two hooks the FreeBSD
  * daemon exposes, read from this app's environment.  Off unless set. */
 extern bool rtw_debug_verbose;
@@ -136,68 +131,6 @@ static const struct lkpi80211_bridge_ops hwsim_bridge = {
 	.scan_complete = bridge_scan_complete,
 };
 
-static uint8_t *
-read_file(const char *path, size_t *out_len)
-{
-	FILE *f;
-	long len;
-	uint8_t *buf;
-
-	f = fopen(path, "rb");
-	if (f == NULL)
-		return NULL;
-	if (fseek(f, 0, SEEK_END) != 0) {
-		fclose(f);
-		return NULL;
-	}
-	len = ftell(f);
-	if (len <= 0) {
-		fclose(f);
-		return NULL;
-	}
-	rewind(f);
-	buf = malloc((size_t)len);
-	if (buf == NULL) {
-		fclose(f);
-		return NULL;
-	}
-	if (fread(buf, 1, (size_t)len, f) != (size_t)len) {
-		free(buf);
-		fclose(f);
-		return NULL;
-	}
-	fclose(f);
-	*out_len = (size_t)len;
-	return buf;
-}
-
-static int
-load_firmware(const char *dir)
-{
-	char path[512];
-	size_t len = 0;
-	uint8_t *buf;
-	int rc;
-
-	snprintf(path, sizeof(path), "%s/rtw8821c_fw.bin", dir);
-	buf = read_file(path, &len);
-	if (buf == NULL) {
-		fprintf(stderr, "firmware not found: %s\n", path);
-		return -1;
-	}
-	rc = lkpi_fw_register("rtw88/rtw8821c_fw.bin", buf, len);
-	if (rc == 0)
-		rc = lkpi_fw_register("rtw8821c_fw.bin", buf, len);
-	if (rc != 0) {
-		fprintf(stderr, "firmware registry rejected %s (rc=%d)\n",
-		    path, rc);
-		free(buf);
-		return -1;
-	}
-	fprintf(stderr, "firmware: %s (%zu bytes)\n", path, len);
-	return 0;
-}
-
 static const uint8_t *
 pick_mac(struct ieee80211_hw *hw, struct rtw_dev *rtwdev, uint8_t mac[6])
 {
@@ -221,46 +154,38 @@ pick_mac(struct ieee80211_hw *hw, struct rtw_dev *rtwdev, uint8_t mac[6])
 }
 
 static int
-run_hwsim(const char *fw_dir, const char *name)
+run_hwsim(const char *fw_dir, const char *name, const char *chip_name)
 {
-	struct uwifi_libusb *usb;
-	struct usb_interface *intf;
-	struct ieee80211_hw *hw;
+	struct uwifi_libusb *usb = NULL;
+	const struct uwifi_chip *chip = NULL;
+	struct usb_interface *intf = NULL;
+	struct ieee80211_hw *hw = NULL;
 	struct rtw_dev *rtwdev;
-	struct usb_device_id id;
 	uint8_t mac[6];
 	char err[256];
 	int rc;
 	int i;
 
-	if (load_firmware(fw_dir) != 0)
+	if (uwifi_chip_open(chip_name, &usb, &chip, err, sizeof(err)) != 0) {
+		fprintf(stderr, "usb: %s\n", err);
 		return 1;
+	}
 	g_medium = uwifi_hwsim_open(name, err, sizeof(err));
 	if (g_medium == NULL) {
 		fprintf(stderr, "hwsim: %s\n", err);
+		uwifi_libusb_close(usb);
 		return 1;
 	}
 	lkpi80211_bridge_register(&hwsim_bridge, NULL);
 
-	usb = uwifi_libusb_open(0x0bda, 0xc820, err, sizeof(err));
-	if (usb == NULL) {
-		fprintf(stderr, "usb: %s\n", err);
+	if (uwifi_chip_probe(chip, fw_dir, &usb, &intf, &hw, err,
+	    sizeof(err)) != 0) {
+		fprintf(stderr, "radio: %s\n", err);
+		if (usb != NULL)
+			uwifi_libusb_close(usb);
 		return 1;
 	}
-	intf = uwifi_libusb_interface(usb);
-	memset(&id, 0, sizeof(id));
-	id.idVendor = 0x0bda;
-	id.idProduct = 0xc820;
-	id.driver_info = (kernel_ulong_t)&rtw8821c_hw_spec;
-
-	rc = rtw_usb_probe(intf, &id);
-	fprintf(stderr, "rtw_usb_probe: rc=%d\n", rc);
-	if (rc != 0) {
-		uwifi_libusb_close(usb);
-		return 1;
-	}
-	hw = usb_get_intfdata(intf);
-	if (hw == NULL || hw->priv == NULL) {
+	if (hw->priv == NULL) {
 		fprintf(stderr, "hwsim: driver did not publish hw\n");
 		uwifi_libusb_close(usb);
 		return 1;
@@ -333,9 +258,10 @@ static void
 usage(const char *argv0)
 {
 	fprintf(stderr,
-	    "usage: %s --fw-dir DIR [--name NAME]\n"
+	    "usage: %s --fw-dir DIR [--name NAME] [--chip NAME]\n"
+	    "       %s --list-chips\n"
 	    "       %s --help\n",
-	    argv0, argv0);
+	    argv0, argv0, argv0);
 }
 
 int
@@ -343,6 +269,8 @@ main(int argc, char **argv)
 {
 	const char *fw_dir = ".";
 	const char *name = "uwifi";
+	const char *chip_name = NULL;
+	int list_chips_flag = 0;
 	int i;
 
 	for (i = 1; i < argc; i++) {
@@ -353,10 +281,18 @@ main(int argc, char **argv)
 			fw_dir = argv[++i];
 		} else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
 			name = argv[++i];
+		} else if (strcmp(argv[i], "--chip") == 0 && i + 1 < argc) {
+			chip_name = argv[++i];
+		} else if (strcmp(argv[i], "--list-chips") == 0) {
+			list_chips_flag = 1;
 		} else {
 			usage(argv[0]);
 			return 2;
 		}
+	}
+	if (list_chips_flag) {
+		uwifi_chip_list(stdout);
+		return 0;
 	}
 	signal(SIGINT, on_signal);
 	signal(SIGTERM, on_signal);
@@ -368,5 +304,5 @@ main(int argc, char **argv)
 	 * device; the rtw88 USB driver plus the hwsim medium need more skbs on
 	 * this development build.  Configure the runtime geometry explicitly. */
 	(void)lkpi_skb_pool_configure(256, 128, 2048, 1);
-	return run_hwsim(fw_dir, name);
+	return run_hwsim(fw_dir, name, chip_name);
 }
