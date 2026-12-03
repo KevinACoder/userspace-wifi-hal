@@ -1,0 +1,129 @@
+diff --git a/etc/MAKEDEV.common b/etc/MAKEDEV.common
+index 23d01821c..b72ccea7d 100644
+--- a/etc/MAKEDEV.common
++++ b/etc/MAKEDEV.common
+@@ -538,3 +538,5 @@ __devitem(efi, efi, EFI runtime services)dnl
+ _mkdev(efi, efi, {-M efi c major_efi_c 0 600-})dnl
+ __devitem(psp, psp, Platform Security Processor)dnl
+ _mkdev(psp, psp, {-M psp c major_psp_c 0 600-})dnl
++__devitem(uwifi, uwifi, userspace Wi-Fi bridge)dnl
++_mkdev(uwifi, uwifi, {-M uwifi c major_uwifi_c 0 600-})dnl
+diff --git a/etc/etc.arm64/MAKEDEV b/etc/etc.arm64/MAKEDEV
+index ac1071b36..23c05da9b 100644
+--- a/etc/etc.arm64/MAKEDEV
++++ b/etc/etc.arm64/MAKEDEV
+@@ -90,6 +90,7 @@
+ #	video*	Video V4L2 devices
+ #	vscsi*	Virtual SCSI controller
+ #	kstat	Kernel Statistics
++#	uwifi	userspace Wi-Fi bridge
+ PATH=/sbin:/usr/sbin:/bin:/usr/bin
+ UNITMULT=64
+ MAKEDEV_PARTITIONS=${MAKEDEV_PARTITIONS:-`sysctl -n kern.maxpartitions`}
+@@ -517,6 +518,10 @@ cd*)
+ 	dodisk2 cd $U 6 15 $U 0
+ 	;;
+ 
++uwifi)
++	M uwifi c 101 0 600
++	;;
++
+ local)
+ 	test -s $T.local && sh $T.local
+ 	;;
+@@ -527,6 +532,7 @@ all)
+ 	R tap1 tap2 tap3 tun0 tun1 tun2 tun3 bio pty0 diskmap vscsi0
+ 	R ch0 audio0 audio1 audio2 audio3 kstat dt bpf fuse pppac pppx
+ 	R hotplug ptm local wscons pci0 pci1 pci2 pci3 uall rmidi0
++	R uwifi
+ 	R rmidi1 rmidi2 rmidi3 rmidi4 rmidi5 rmidi6 rmidi7 tuner0
+ 	R radio0 video0 video1 video2 video3 uk0 random tty00 tty01
+ 	R tty02 tty03 tty04 tty05 tty06 tty07 tty08 tty09 tty0a tty0b
+diff --git a/etc/etc.arm64/MAKEDEV.md b/etc/etc.arm64/MAKEDEV.md
+index 5663523c2..0215aa10b 100644
+--- a/etc/etc.arm64/MAKEDEV.md
++++ b/etc/etc.arm64/MAKEDEV.md
+@@ -86,6 +86,7 @@ _DEV(uk, 20)
+ _DEV(vi, 44)
+ _DEV(vscsi, 89)
+ _DEV(kstat, 51)
++_DEV(uwifi, 101)
+ dnl
+ divert(__mddivert)dnl
+ dnl
+@@ -117,5 +118,6 @@ target(all, bktr, 0)dnl
+ target(all, gpio, 0, 1, 2)dnl
+ target(all, dri)dnl
+ target(all, ipmi, 0)dnl
++target(all, uwifi)dnl
+ target(all, efi)dnl
+ twrget(ramd, wsdisp, ttyC, 0)dnl
+diff --git a/sys/arch/arm64/arm64/conf.c b/sys/arch/arm64/arm64/conf.c
+index a23913382..537f0cd69 100644
+--- a/sys/arch/arm64/arm64/conf.c
++++ b/sys/arch/arm64/arm64/conf.c
+@@ -95,6 +95,7 @@ cdev_decl(lpt);
+ #include "uhid.h"
+ #include "fido.h"
+ #include "ujoy.h"
++#include "uwifi.h"
+ #include "ugen.h"
+ #include "ulpt.h"
+ #include "ucom.h"
+@@ -233,6 +234,7 @@ struct cdevsw	cdevsw[] =
+ 	cdev_fido_init(NFIDO,fido),	/* 98: FIDO/U2F security key */
+ 	cdev_pppx_init(NPPPX,pppac),	/* 99: PPP Access Concentrator */
+ 	cdev_ujoy_init(NUJOY,ujoy),	/* 100: USB joystick/gamecontroller */
++	cdev_uwifi_init(NUWIFI,uwifi),	/* 101: userspace Wi-Fi bridge */
+ };
+ int	nchrdev = nitems(cdevsw);
+ 
+diff --git a/sys/arch/arm64/conf/GENERIC b/sys/arch/arm64/conf/GENERIC
+index 1e7e124c0..337791670 100644
+--- a/sys/arch/arm64/conf/GENERIC
++++ b/sys/arch/arm64/conf/GENERIC
+@@ -652,3 +652,6 @@ pseudo-device	dt
+ 
+ # mouse & keyboard multiplexor pseudo-devices
+ pseudo-device	wsmux		2
++
++# userspace Wi-Fi bridge (/dev/uwifi, fixed uwifi0)
++pseudo-device	uwifi
+diff --git a/sys/arch/arm64/include/conf.h b/sys/arch/arm64/include/conf.h
+index c933c5c11..aacbeeb89 100644
+--- a/sys/arch/arm64/include/conf.h
++++ b/sys/arch/arm64/include/conf.h
+@@ -58,4 +58,13 @@ cdev_decl(openprom);
+ cdev_decl(apm);
+ cdev_decl(acpiapm);
+ 
++/* open, close, read, write, ioctl, kqueue */
++#define cdev_uwifi_init(c,n) { \
++	dev_init(c,n,open), dev_init(c,n,close), dev_init(c,n,read), \
++	dev_init(c,n,write), dev_init(c,n,ioctl), \
++	(dev_type_stop((*))) enodev, 0, \
++	(dev_type_mmap((*))) enodev, 0, 0, dev_init(c,n,kqfilter) }
++
++cdev_decl(uwifi);
++
+ #endif	/* _MACHINE_CONF_H_ */
+diff --git a/sys/conf/files b/sys/conf/files
+index 6ed35cba9..cf40c2664 100644
+--- a/sys/conf/files
++++ b/sys/conf/files
+@@ -612,6 +612,7 @@ pseudo-device mpw: ifnet, mpls, ether
+ pseudo-device mpip: ifnet, mpls
+ pseudo-device bpe: ifnet, ether, ifmedia, etherbridge
+ pseudo-device vether: ifnet, ether
++pseudo-device uwifi: ifnet, ether, ifmedia, wlan
+ pseudo-device pppx: ifnet
+ pseudo-device vxlan: ifnet, ether, etherbridge
+ pseudo-device wg: ifnet
+@@ -881,6 +882,7 @@ file net/if_mpw.c			mpw
+ file net/if_mpip.c			mpip
+ file net/if_bpe.c			bpe			needs-count
+ file net/if_vether.c			vether
++file dev/uwifi.c			uwifi			needs-flag
+ file net/if_rport.c			rport
+ file net/if_pair.c			pair
+ file net/if_pppx.c			pppx			needs-count

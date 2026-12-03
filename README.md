@@ -52,7 +52,9 @@ only the registry row, the chip's build objects and its firmware are new.
 
 The OpenBSD path is functional on the RTL8822BU: cold-boot WPA2 association,
 DHCP and ping 20/20 passed 2/2 on RK3568.  See `adapters/openbsd/README.md`
-for the cdev wire contract, build and run instructions.
+for the cdev wire contract, build and run instructions, and
+`kernel/openbsd/README.md` for the in-tree `uwifi(4)` kernel side, the
+integration patch and the source-sync check.
 
 Station support status:
 
