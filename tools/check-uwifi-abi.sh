@@ -8,6 +8,7 @@
 #   OBSD_SRC=/path/to/openbsd-src tools/check-uwifi-abi.sh
 #
 set -u
+cd "$(dirname "$0")/.."
 
 if [ -z "${OBSD_SRC:-}" ]; then
 	echo "check-uwifi-abi: set OBSD_SRC to the OpenBSD source tree" >&2
