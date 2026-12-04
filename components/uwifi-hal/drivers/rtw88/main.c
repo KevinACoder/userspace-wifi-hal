@@ -130,6 +130,11 @@ u32 rtw_debug_data_rateid[16];
 u32 rtw_debug_data_macid[64];
 u32 rtw_debug_rx_desc_n;
 u32 rtw_debug_rx_desc_rate[64];
+u32 rtw_debug_ra_rpt_n;
+u8 rtw_debug_ra_rpt_mac;
+u8 rtw_debug_ra_rpt_rate;
+u8 rtw_debug_ra_rpt_sgi;
+u8 rtw_debug_ra_rpt_bw;
 u32 rtw_debug_wq_runs;
 u32 rtw_debug_wq_frames;
 u64 rtw_debug_wq_wake_ns_sum;
@@ -147,6 +152,15 @@ void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
 		return;
 	rtw_info(rtwdev, "txrpt ok=%u fail=%u\n", rtw_debug_tx_ok,
 		 rtw_debug_tx_fail);
+	rtw_info(rtwdev, "ra_rpt n=%u mac=%u rate=%u sgi=%u bw=%u\n",
+		 rtw_debug_ra_rpt_n, rtw_debug_ra_rpt_mac,
+		 rtw_debug_ra_rpt_rate, rtw_debug_ra_rpt_sgi,
+		 rtw_debug_ra_rpt_bw);
+	rtw_debug_ra_rpt_n = 0;
+	rtw_debug_ra_rpt_mac = 0;
+	rtw_debug_ra_rpt_rate = 0;
+	rtw_debug_ra_rpt_sgi = 0;
+	rtw_debug_ra_rpt_bw = 0;
 	if (rtw_tx_desc_dump > 0)
 		rtw_info(rtwdev, "txdesc dumped=%u\n", rtw_tx_desc_dumped);
 	for (i = 0; i < RTW_DEBUG_RATE_SLOTS; i++) {
@@ -1519,15 +1533,20 @@ void rtw_update_sta_info(struct rtw_dev *rtwdev, struct rtw_sta_info *si,
 
 	if (rtw_debug_verbose)
 		rtw_info(rtwdev,
-		    "sta %pM caps supp=0x%x ht=%u mcs0=0x%x mcs1=0x%x "
-		    "ra_mask=0x%llx rate_id=%u bw=%u sgi=%d set=0x%x\n",
-		    sta->addr,
+		    "sta %02x:%02x:%02x:%02x:%02x:%02x caps supp=0x%x "
+		    "ht=%u mcs0=0x%x mcs1=0x%x "
+		    "ra_mask=0x%llx rate_id=%u bw=%u sgi=%d set=0x%x "
+		    "rssi=%u lvl=%u\n",
+		    sta->addr[0], sta->addr[1], sta->addr[2],
+		    sta->addr[3], sta->addr[4], sta->addr[5],
 		    sta->deflink.supp_rates[NL80211_BAND_2GHZ],
 		    sta->deflink.ht_cap.ht_supported,
 		    sta->deflink.ht_cap.mcs.rx_mask[0],
 		    sta->deflink.ht_cap.mcs.rx_mask[1],
 		    (unsigned long long)ra_mask, rate_id, bw_mode,
-		    is_support_sgi, wireless_set);
+		    is_support_sgi, wireless_set,
+		    (unsigned)ewma_rssi_read(&si->avg_rssi),
+		    (unsigned)si->rssi_level);
 
 	rtw_fw_send_ra_info(rtwdev, si, reset_ra_mask);
 }

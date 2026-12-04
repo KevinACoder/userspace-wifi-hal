@@ -213,6 +213,14 @@ static void rtw_fw_ra_report_handle(struct rtw_dev *rtwdev, u8 *payload,
 
 	rtwdev->dm_info.tx_rate = u8_get_bits(ra_rpt->rate_sgi,
 					      RTW_C2H_RA_RPT_RATE);
+	if (rtw_debug_verbose) {
+		rtw_debug_ra_rpt_n++;
+		rtw_debug_ra_rpt_mac = ra_rpt->mac_id;
+		rtw_debug_ra_rpt_rate = rtwdev->dm_info.tx_rate;
+		rtw_debug_ra_rpt_sgi =
+		    (ra_rpt->rate_sgi & RTW_C2H_RA_RPT_SGI) != 0;
+		rtw_debug_ra_rpt_bw = ra_rpt->bw;
+	}
 	ra_data.rtwdev = rtwdev;
 	ra_data.payload = payload;
 	ra_data.length = length;

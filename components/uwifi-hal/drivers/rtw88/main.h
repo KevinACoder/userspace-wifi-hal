@@ -85,6 +85,18 @@ extern u32 rtw_debug_data_macid[64];
  * "the USB receive lane is the wall". */
 extern u32 rtw_debug_rx_desc_n;
 extern u32 rtw_debug_rx_desc_rate[64];
+/* Diagnostic (UWIFI_HAL_VERBOSE): firmware rate-adaptation reports seen since
+ * the last stats dump.  A report is the only place the firmware says which
+ * rate it actually transmits at (the transmit descriptor's rate field is the
+ * station's capability ceiling, not the chosen rate), so ra_rate[] is the
+ * firmware's own histogram of that choice.  The count separates "the firmware
+ * never reported" from "it reported rates outside the histogram", and the
+ * last mac/rate/sgi/bw show what the newest report carried. */
+extern u32 rtw_debug_ra_rpt_n;
+extern u8 rtw_debug_ra_rpt_mac;
+extern u8 rtw_debug_ra_rpt_rate;
+extern u8 rtw_debug_ra_rpt_sgi;
+extern u8 rtw_debug_ra_rpt_bw;
 /* Diagnostic (UWIFI_HAL_VERBOSE): transmit wake/work timing.  The gap between
  * the bridge's wake_tx_queue call and the driver's work starting is the part
  * of the handoff the per-frame latency histogram cannot see; busy is how long
