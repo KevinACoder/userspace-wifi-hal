@@ -107,6 +107,10 @@ extern int rtw_usb_tx_batch_us;
  * A/B in usb.c); 0 restores the chip's upstream value, and the environment
  * variable overrides both for validation work. */
 extern int rtw_usb_tx_agg_max;
+/* Receive aggregation register overrides (UWIFI_RX_AGG_SIZE / UWIFI_RX_AGG_TO):
+ * 0 keeps the chip's upstream size/timeout.  Validation knob only. */
+extern int rtw_usb_rx_agg_size;
+extern int rtw_usb_rx_agg_to;
 void rtw_set_fix_rate_debug(struct rtw_dev *rtwdev, u8 rate);
 /*
  * Diagnostic (UWIFI_FIX_RATE_SCOPE=unicast): the fixed rate applies only to

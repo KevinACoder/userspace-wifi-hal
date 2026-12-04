@@ -64,6 +64,17 @@ int rtw_usb_tx_batch_us;
  */
 int rtw_usb_tx_agg_max = 1;
 
+/*
+ * Receive aggregation tuning (UWIFI_RX_AGG_SIZE / UWIFI_RX_AGG_TO): the
+ * 8822B's REG_RXDMA_AGG_PG_TH size/timeout pair, 0 = the chip's upstream
+ * value (0x5 / 0x20).  The device aggregates received frames up to the size
+ * threshold or the timeout before it hands one USB transfer over, and the
+ * userspace transport has one transfer in flight per endpoint, so the bytes
+ * per transfer is the receive rate.  Validation knob only.
+ */
+int rtw_usb_rx_agg_size;
+int rtw_usb_rx_agg_to;
+
 static unsigned int rtw_usb_tx_agg_limit(struct rtw_dev *rtwdev)
 {
 	if (rtw_usb_tx_agg_max > 0)
@@ -1070,8 +1081,8 @@ static void rtw_usb_dynamic_rx_agg_v1(struct rtw_dev *rtwdev, bool enable)
 	rtw_write8_clr(rtwdev, REG_RXDMA_AGG_PG_TH + 3, BIT(7));
 
 	if (enable) {
-		size = 0x5;
-		timeout = 0x20;
+		size = rtw_usb_rx_agg_size != 0 ? (u8)rtw_usb_rx_agg_size : 0x5;
+		timeout = rtw_usb_rx_agg_to != 0 ? (u8)rtw_usb_rx_agg_to : 0x20;
 	} else {
 		size = 0x0;
 		timeout = 0x1;

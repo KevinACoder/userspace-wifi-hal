@@ -198,6 +198,30 @@ uwifi_daemon_run(const char *fw_dir, const char *chip_name)
 			fprintf(stderr, "debug: tx_agg_max=%d\n",
 			    rtw_usb_tx_agg_max);
 		}
+		{
+			const char *eps = getenv("UWIFI_TX_EP_SPLIT");
+
+			if (eps != NULL) {
+				lkpi80211_tx_ep_split = atoi(eps);
+				fprintf(stderr, "debug: tx_ep_split=%d\n",
+				    lkpi80211_tx_ep_split);
+			}
+		}
+		{
+			const char *rxa = getenv("UWIFI_RX_AGG_SIZE");
+			const char *rxt = getenv("UWIFI_RX_AGG_TO");
+
+			if (rxa != NULL) {
+				rtw_usb_rx_agg_size = atoi(rxa);
+				fprintf(stderr, "debug: rx_agg_size=%d\n",
+				    rtw_usb_rx_agg_size);
+			}
+			if (rxt != NULL) {
+				rtw_usb_rx_agg_to = atoi(rxt);
+				fprintf(stderr, "debug: rx_agg_to=%d\n",
+				    rtw_usb_rx_agg_to);
+			}
+		}
 	}
 	fprintf(stderr, "uwifi-hald: radio ready, entering the bridge loop\n");
 	while (!g_stop) {

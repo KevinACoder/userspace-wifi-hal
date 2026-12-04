@@ -2889,6 +2889,16 @@ lkpi80211_tx_headroom_check(struct ieee80211_hw *hw, struct sk_buff *skb)
 	    skb_headroom(skb), hw->extra_tx_headroom);
 }
 
+/*
+ * Transmit-endpoint split (UWIFI_TX_EP_SPLIT=<qsel>): the OpenBSD ugen lane
+ * runs one synchronous transfer at a time per endpoint, so a second bulk OUT
+ * endpoint is a second lane worker.  The rtw88 USB queue map sends TID0/3 to
+ * the BE endpoint and TID4/5 to the VI endpoint, so marking half of the data
+ * frames with a VI queue selects a different endpoint for them.  Validation
+ * knob only: 0 (default) leaves every frame on the driver's own selection.
+ */
+int lkpi80211_tx_ep_split;
+
 void
 lkpi80211_drv_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta, struct sk_buff *skb)
@@ -2899,6 +2909,15 @@ lkpi80211_drv_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	if (hw == NULL || skb == NULL)
 		return;
+	if (lkpi80211_tx_ep_split != 0) {
+		const struct ieee80211_hdr *hdr =
+		    (const struct ieee80211_hdr *)skb->data;
+		static unsigned int split_n;
+
+		if (ieee80211_is_data(hdr->frame_control) &&
+		    ((split_n++ & 1u) != 0u))
+			skb->priority = (u32)lkpi80211_tx_ep_split;
+	}
 	ctx = LKPI80211_CTX(hw);
 	if (ctx->ops->tx == NULL) {
 		lkpi_skb_free(skb);

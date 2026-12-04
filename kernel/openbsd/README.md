@@ -8,7 +8,7 @@ loadable module in `kernel/freebsd/if_uwifi/`:
 - `sys/dev/uwifi.c` — fixed `uwifi0` net80211 bridge (`uwifiattach()`), the
   `/dev/uwifi` character device and the frame/event tunnel;
 - `sys/dev/uwifi_cdev.h` — byte-identical copy of `include/uwifi_cdev.h`
-  (wire contract v1);
+  (wire contract v2);
 - `config.patch` — the tree integration edits (GENERIC, `sys/conf/files`,
   arm64 `conf.c`/`conf.h`, cdev major 101, MAKEDEV);
 - `uwifi/` — mirror of the two source files, kept byte-identical to the

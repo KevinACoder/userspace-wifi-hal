@@ -1259,17 +1259,6 @@ lkpi_usb_kick(struct lkpi_usb_ep *ep)
 		ep->kicks++;
 		spin_unlock_irqrestore(&ep->lock, flags);
 
-		{
-			static unsigned bc;
-
-			if (bc < 6) {
-				bc++;
-				lkpi_printf(ULOG_ERROR_LEVEL,
-				    "BC: kick claim addr=0x%02x pipe=0x%08x len=%u\n",
-				    ep->ep_addr, (unsigned)urb->pipe,
-				    (unsigned)urb->transfer_buffer_length);
-			}
-		}
 		ret = lkpi_usb_arm(ep, urb);
 		if (ret == -ENOMEM) {
 			/* the DMA stage pool IS this pipeline's flow
@@ -1280,16 +1269,6 @@ lkpi_usb_kick(struct lkpi_usb_ep *ep)
 		}
 		if (ret == 0)
 			ret = lkpi_usb_be_submit_urb(&ep->be);
-		{
-			static unsigned bc;
-
-			if (bc < 6) {
-				bc++;
-				lkpi_printf(ULOG_ERROR_LEVEL,
-				    "BC: kick submit addr=0x%02x ret=%d\n",
-				    ep->ep_addr, ret);
-			}
-		}
 		if (ret == 0) {
 #ifdef CONFIG_LKPI_CENSUS
 			lkpi_usb_census_armed(ep);

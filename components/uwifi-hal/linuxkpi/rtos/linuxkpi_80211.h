@@ -182,6 +182,11 @@ struct ieee80211_key_conf *
 
 /* ops->tx(hw, control, skb): the bridge's outgoing frame (its own management
  * transmission rides this after the net80211 framing is done) */
+/* UWIFI_TX_EP_SPLIT: non-zero marks alternating data frames with this queue
+ * selector (4 = VI), whose rtw88 USB queue map is a different bulk OUT
+ * endpoint from the BE default.  Validation knob; 0 keeps the driver's own
+ * selection. */
+extern int	lkpi80211_tx_ep_split;
 void	lkpi80211_drv_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	    struct ieee80211_sta *sta, struct sk_buff *skb);
 
