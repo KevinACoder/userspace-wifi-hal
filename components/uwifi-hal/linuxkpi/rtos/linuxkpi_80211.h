@@ -249,6 +249,13 @@ void	lkpi80211_set_tx_wake_cb(struct ieee80211_hw *hw, void (*cb)(void *),
  */
 void	lkpi80211_ops_census_dump(void);
 
+/*
+ * Transmit-entry probe: keep one ring of per-frame timestamps along
+ * lkpi80211_tx() and print it with the ops census.  `spec` is the slot count
+ * (0 or absent leaves the probe off); see the comment at the implementation.
+ */
+void	lkpi80211_tx_probe_config(const char *spec);
+
 void	lkpi80211_beacon_set(struct ieee80211_hw *hw,
 	    struct ieee80211_vif *vif, const void *frame, size_t len,
 	    u16 tim_offset);

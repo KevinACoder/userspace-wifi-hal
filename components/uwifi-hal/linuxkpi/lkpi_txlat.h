@@ -68,6 +68,13 @@ _Static_assert(LKPI_TXLAT_SLOT_OFFSET + LKPI_TXLAT_SLOT_SIZE <=
 /* the monotonic nanosecond clock the timeline uses (POSIX builds) */
 u64 lkpi_txlat_now_ns(void);
 
+/*
+ * The calling thread's own CPU clock, or 0 where the host has none.  Paired
+ * with now_ns() at two points it separates a slow statement (both advance)
+ * from a thread that was not scheduled (wall advances, CPU does not).
+ */
+u64 lkpi_txlat_cpu_ns(void);
+
 void	lkpi_txlat_enable(unsigned int on);
 int	lkpi_txlat_enabled(void);
 void	lkpi_txlat_mark(struct sk_buff *skb, enum lkpi_txlat_stage slot);

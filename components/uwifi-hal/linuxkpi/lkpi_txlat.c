@@ -77,6 +77,20 @@ lkpi_txlat_now_ns(void)
 #endif
 }
 
+u64
+lkpi_txlat_cpu_ns(void)
+{
+#if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+		return (0);
+	return ((u64)ts.tv_sec * 1000000000ULL + (u64)ts.tv_nsec);
+#else
+	return (0);
+#endif
+}
+
 static struct lkpi_txlat_slot *
 lkpi_txlat_of(struct sk_buff *skb, int alloc)
 {

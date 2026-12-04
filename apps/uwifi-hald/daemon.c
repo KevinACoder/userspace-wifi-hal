@@ -164,11 +164,19 @@ uwifi_daemon_run(const char *fw_dir, const char *chip_name)
 		const char *lat = getenv("UWIFI_TX_LAT");
 		const char *batch = getenv("UWIFI_USB_TX_BATCH");
 		const char *agg = getenv("UWIFI_USB_TX_AGG");
+		const char *probe = getenv("UWIFI_TX_PROBE");
 
 		if (lat != NULL && lat[0] == '1') {
 			lkpi_txlat_enable(1);
 			lkpi_txlat_reset();
 			fprintf(stderr, "debug: tx_lat=1\n");
+		}
+		/* Per-frame timestamps along the transmit entry, printed with the
+		 * ops census (SIGUSR1).  A count, not a switch: the ring keeps the
+		 * last N frames of a window.  Off by default. */
+		if (probe != NULL && probe[0] != '\0') {
+			lkpi80211_tx_probe_config(probe);
+			fprintf(stderr, "debug: tx_probe=%s\n", probe);
 		}
 		/* Coalescing window for the transmit URB (microseconds): lets one
 		 * transfer carry several frames instead of one.  Off by default. */

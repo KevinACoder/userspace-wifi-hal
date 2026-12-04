@@ -39,6 +39,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "linuxkpi_core.h"
@@ -106,6 +107,7 @@ static void lkpi80211_scan_complete_work(struct work_struct *w);
  * ieee80211_wake_queues queues it) */
 static void lkpi80211_tx_wake_work(struct work_struct *w);
 static void lkpi80211_tx_kick_work(struct work_struct *w);
+static void lkpi80211_tx_probe_dump(void);
 
 /*
  * The hw context this file owns. `hw` is first so a pointer to the context and
@@ -1981,6 +1983,7 @@ lkpi80211_ops_census_dump(void)
 		    lkpi_ops_names[i],
 		    __atomic_load_n(&lkpi_ops_calls[i], __ATOMIC_RELAXED));
 	lkpi80211_tx_span_dump();
+	lkpi80211_tx_probe_dump();
 }
 
 int
@@ -2959,6 +2962,195 @@ lkpi80211_drv_ampdu_action(struct ieee80211_hw *hw,
 #define LKPI_MGD_PREP 1
 #endif
 
+/*
+ * The transmit-entry probe: for a bounded run of frames, six timestamps along
+ * this entry plus the calling thread's own CPU clock, kept in a static ring and
+ * printed with the ops census.  It answers "which statement inside the entry
+ * costs the milliseconds the transport measures" without writing to stderr
+ * while the window runs - a per-frame print costs more than the thing being
+ * measured (that mistake was paid for once already).  Off unless the daemon
+ * reads a "<skip>,<count>" specification from UWIFI_TX_PROBE: the first skip
+ * frames are counted without touching a clock, then count consecutive frames
+ * are stamped once each.
+ *
+ * The stamps bracket what is left of the prologue: the headroom guard, the
+ * frame-control read, the queue selection, the driver's headroom check, and
+ * the hand-over to the txq engine.  `prev_entry` is the previous *sampled*
+ * frame's entry stamp, so a probe line also says whether the bridge called
+ * back immediately or after a gap (that is how a wall outside the entry shows
+ * up here).  A dump re-arms the probe for the next window.
+ */
+#define	LKPI_TX_PROBE_MAX	64
+enum {
+	LKPI_TXP_ENTRY = 0,
+	LKPI_TXP_GATE,
+	LKPI_TXP_FC,
+	LKPI_TXP_SEL,
+	LKPI_TXP_CHECK,
+	LKPI_TXP_ENQ,
+	LKPI_TXP_NSLOT
+};
+
+struct lkpi_tx_probe_frame {
+	u64	t[LKPI_TXP_NSLOT];
+	u64	cpu0;
+	u64	cpu1;
+	u64	prev_entry;
+	u16	len;
+	u8	seen;		/* reached the hand-over stamp */
+};
+
+static struct lkpi_tx_probe_frame lkpi_tx_probe[LKPI_TX_PROBE_MAX];
+static unsigned int lkpi_tx_probe_slots;	/* 0: probe off */
+static unsigned int lkpi_tx_probe_next;
+static unsigned int lkpi_tx_probe_arm;		/* samples still to take */
+static u64 lkpi_tx_probe_skip;			/* frames to count silently */
+static u64 lkpi_tx_probe_seen;
+static u64 lkpi_tx_probe_frames;
+static u64 lkpi_tx_probe_prev_entry;
+
+static struct lkpi_tx_probe_frame *
+lkpi80211_tx_probe_frame(unsigned int len)
+{
+	struct lkpi_tx_probe_frame *f;
+	u64 now;
+
+	if (lkpi_tx_probe_slots == 0 || lkpi_tx_probe_arm == 0)
+		return (NULL);
+	if (lkpi_tx_probe_seen++ < lkpi_tx_probe_skip)
+		return (NULL);
+	f = &lkpi_tx_probe[lkpi_tx_probe_next % lkpi_tx_probe_slots];
+	lkpi_tx_probe_next++;
+	lkpi_tx_probe_arm--;
+	memset(f, 0, sizeof(*f));
+	now = lkpi_txlat_now_ns();
+	f->prev_entry = lkpi_tx_probe_prev_entry;
+	f->t[LKPI_TXP_ENTRY] = now;
+	lkpi_tx_probe_prev_entry = now;
+	f->cpu0 = lkpi_txlat_cpu_ns();
+	f->len = (u16)(len > 0xffffu ? 0xffffu : len);
+	lkpi_tx_probe_frames++;
+	return (f);
+}
+
+static inline void
+lkpi80211_tx_probe_stamp(struct lkpi_tx_probe_frame *f, unsigned int slot)
+{
+
+	if (f != NULL && slot < LKPI_TXP_NSLOT)
+		f->t[slot] = lkpi_txlat_now_ns();
+}
+
+void
+lkpi80211_tx_probe_config(const char *spec)
+{
+	unsigned long skip = 0, count = 0;
+	int fields;
+
+	if (spec == NULL || spec[0] == '\0')
+		return;
+	fields = sscanf(spec, "%lu,%lu", &skip, &count);
+	if (fields == 0)
+		return;
+	if (fields == 1) {
+		/* a bare count means "sample the next window immediately" */
+		count = skip;
+		skip = 0;
+	}
+	if (count == 0)
+		return;
+	if (count > LKPI_TX_PROBE_MAX)
+		count = LKPI_TX_PROBE_MAX;
+	memset(lkpi_tx_probe, 0, sizeof(lkpi_tx_probe));
+	lkpi_tx_probe_slots = (unsigned int)count;
+	lkpi_tx_probe_next = 0;
+	lkpi_tx_probe_arm = (unsigned int)count;
+	lkpi_tx_probe_skip = (u64)skip;
+	lkpi_tx_probe_seen = 0;
+	lkpi_tx_probe_frames = 0;
+	lkpi_tx_probe_prev_entry = 0;
+}
+
+static void
+lkpi80211_tx_probe_dump(void)
+{
+	unsigned int i, slot;
+	u64 max[LKPI_TXP_NSLOT];
+
+	if (lkpi_tx_probe_slots == 0)
+		return;
+	memset(max, 0, sizeof(max));
+	for (i = 0; i < lkpi_tx_probe_slots; i++) {
+		const struct lkpi_tx_probe_frame *f = &lkpi_tx_probe[i];
+		u64 gap, cpu;
+
+		if (f->t[LKPI_TXP_ENTRY] == 0)
+			continue;
+		gap = (f->prev_entry != 0 &&
+		    f->t[LKPI_TXP_ENTRY] > f->prev_entry) ?
+		    f->t[LKPI_TXP_ENTRY] - f->prev_entry : 0;
+		cpu = (f->cpu1 != 0 && f->cpu1 > f->cpu0) ?
+		    f->cpu1 - f->cpu0 : 0;
+		lkpi_printf(ULOG_INFO_LEVEL,
+		    "txprobe len=%u seen=%u gap_us=%llu entry_gate_us=%llu "
+		    "gate_fc_us=%llu fc_sel_us=%llu sel_check_us=%llu "
+		    "check_enq_us=%llu total_us=%llu cpu_us=%llu\n",
+		    (unsigned)f->len, (unsigned)f->seen,
+		    (unsigned long long)(gap / 1000u),
+		    (unsigned long long)((f->t[LKPI_TXP_GATE] != 0 &&
+		    f->t[LKPI_TXP_GATE] > f->t[LKPI_TXP_ENTRY]) ?
+		    (f->t[LKPI_TXP_GATE] - f->t[LKPI_TXP_ENTRY]) / 1000u : 0),
+		    (unsigned long long)((f->t[LKPI_TXP_FC] != 0 &&
+		    f->t[LKPI_TXP_FC] > f->t[LKPI_TXP_GATE]) ?
+		    (f->t[LKPI_TXP_FC] - f->t[LKPI_TXP_GATE]) / 1000u : 0),
+		    (unsigned long long)((f->t[LKPI_TXP_SEL] != 0 &&
+		    f->t[LKPI_TXP_SEL] > f->t[LKPI_TXP_FC]) ?
+		    (f->t[LKPI_TXP_SEL] - f->t[LKPI_TXP_FC]) / 1000u : 0),
+		    (unsigned long long)((f->t[LKPI_TXP_CHECK] != 0 &&
+		    f->t[LKPI_TXP_CHECK] > f->t[LKPI_TXP_SEL]) ?
+		    (f->t[LKPI_TXP_CHECK] - f->t[LKPI_TXP_SEL]) / 1000u : 0),
+		    (unsigned long long)((f->t[LKPI_TXP_ENQ] != 0 &&
+		    f->t[LKPI_TXP_ENQ] > f->t[LKPI_TXP_CHECK]) ?
+		    (f->t[LKPI_TXP_ENQ] - f->t[LKPI_TXP_CHECK]) / 1000u : 0),
+		    (unsigned long long)((f->t[LKPI_TXP_ENQ] != 0 &&
+		    f->t[LKPI_TXP_ENQ] > f->t[LKPI_TXP_ENTRY]) ?
+		    (f->t[LKPI_TXP_ENQ] - f->t[LKPI_TXP_ENTRY]) / 1000u : 0),
+		    (unsigned long long)(cpu / 1000u));
+		for (slot = LKPI_TXP_ENTRY + 1; slot < LKPI_TXP_NSLOT; slot++) {
+			u64 d;
+
+			if (f->t[slot] == 0 || f->t[slot - 1] == 0 ||
+			    f->t[slot] <= f->t[slot - 1])
+				continue;
+			d = f->t[slot] - f->t[slot - 1];
+			if (d > max[slot])
+				max[slot] = d;
+		}
+		if (f->t[LKPI_TXP_ENQ] != 0 &&
+		    f->t[LKPI_TXP_ENQ] - f->t[LKPI_TXP_ENTRY] > max[LKPI_TXP_ENTRY])
+			max[LKPI_TXP_ENTRY] = f->t[LKPI_TXP_ENQ] -
+			    f->t[LKPI_TXP_ENTRY];
+	}
+	lkpi_printf(ULOG_INFO_LEVEL, "txprobe: frames=%llu slots=%u "
+	    "max_total_us=%llu max_gate_us=%llu max_fc_us=%llu "
+	    "max_sel_us=%llu max_check_us=%llu max_enq_us=%llu\n",
+	    (unsigned long long)lkpi_tx_probe_frames, lkpi_tx_probe_slots,
+	    (unsigned long long)(max[LKPI_TXP_ENTRY] / 1000u),
+	    (unsigned long long)(max[LKPI_TXP_GATE] / 1000u),
+	    (unsigned long long)(max[LKPI_TXP_FC] / 1000u),
+	    (unsigned long long)(max[LKPI_TXP_SEL] / 1000u),
+	    (unsigned long long)(max[LKPI_TXP_CHECK] / 1000u),
+	    (unsigned long long)(max[LKPI_TXP_ENQ] / 1000u));
+	/* one dump describes one window; the next one samples from its start */
+	memset(lkpi_tx_probe, 0, sizeof(lkpi_tx_probe));
+	lkpi_tx_probe_next = 0;
+	lkpi_tx_probe_arm = lkpi_tx_probe_slots;
+	lkpi_tx_probe_skip = 0;
+	lkpi_tx_probe_seen = 0;
+	lkpi_tx_probe_frames = 0;
+	lkpi_tx_probe_prev_entry = 0;
+}
+
 void
 lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta, struct sk_buff *skb)
@@ -2967,6 +3159,7 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct lkpi80211_hw_ctx *ctx;
 	struct ieee80211_hdr *hdr;
 	struct ieee80211_txq *txq = NULL;
+	struct lkpi_tx_probe_frame *probe;
 	__le16 fc;
 
 	if (hw == NULL || skb == NULL)
@@ -2974,22 +3167,7 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	ctx = LKPI80211_CTX(hw);
 	lkpi_tx_ctx = ctx;
 	lkpi_txlat_mark_present(skb, LKPI_TXLAT_TXENTER);
-	if (skb->len >= 500) {
-		static unsigned trace_n;
-
-		if (trace_n < 6) {
-			const unsigned char *d = skb->data;
-
-			trace_n++;
-			lkpi_printf(ULOG_ERROR_LEVEL,
-			    "lkpi80211: tx len=%u hr=%u first="
-			    "%02x %02x %02x %02x %02x %02x %02x %02x "
-			    "ret=%p skb=%p\n",
-			    (unsigned)skb->len, skb_headroom(skb),
-			    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
-			    __builtin_return_address(0), skb);
-		}
-	}
+	probe = lkpi80211_tx_probe_frame(skb->len);
 	/*
 	 * Every frame that reaches this entry is about to be handed to the
 	 * driver's transmit op, which pushes its own descriptor on and declares
@@ -3021,15 +3199,8 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	}
 	hdr = (struct ieee80211_hdr *)skb->data;
 	fc = hdr->frame_control;
-	{
-		static unsigned bc;
-
-		if (bc < 4) {
-			bc++;
-			lkpi_printf(ULOG_ERROR_LEVEL, "BC: port tx fc=0x%04x len=%u\n",
-			    le16_to_cpu(fc), skb->len);
-		}
-	}
+	lkpi80211_tx_probe_stamp(probe, LKPI_TXP_GATE);
+	lkpi80211_tx_probe_stamp(probe, LKPI_TXP_FC);
 
 	/*
 	 * The managed-exchange preparation, before the frame is handed down:
@@ -3110,6 +3281,7 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		txq = vif->txq;
 	}
 
+	lkpi80211_tx_probe_stamp(probe, LKPI_TXP_SEL);
 	if (txq == NULL) {
 		/* nothing owns it: the interface's own transmit entry */
 		lkpi80211_drv_tx(hw, vif, sta, skb);
@@ -3122,6 +3294,7 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		return;
 	}
 	lkpi80211_tx_headroom_check(hw, skb);
+	lkpi80211_tx_probe_stamp(probe, LKPI_TXP_CHECK);
 	/*
 	 * The access category the queue belongs to, written where mac80211's
 	 * ieee80211_select_queue() writes it.  The driver reads this field
@@ -3153,6 +3326,11 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			    skb->len, skb_headroom(skb), hw->extra_tx_headroom);
 		}
 	}
+	lkpi80211_tx_probe_stamp(probe, LKPI_TXP_ENQ);
+	if (probe != NULL) {
+		probe->seen = 1;
+		probe->cpu1 = lkpi_txlat_cpu_ns();
+	}
 	lkpi_txlat_mark_present(skb, LKPI_TXLAT_ENQ);
 	{
 		u64 t0 = lkpi_txlat_now_ns();
@@ -3181,14 +3359,6 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 				if (d > lkpi_tx_dbg_enq_max)
 					lkpi_tx_dbg_enq_max = d;
 			}
-		}
-	}
-	{
-		static unsigned bc;
-
-		if (bc < 4) {
-			bc++;
-			lkpi_printf(ULOG_ERROR_LEVEL, "BC: port queued\n");
 		}
 	}
 	/*
