@@ -3151,6 +3151,24 @@ lkpi80211_tx_probe_dump(void)
 	lkpi_tx_probe_prev_entry = 0;
 }
 
+/*
+ * Is this frame a data frame?  The queue selection below asks the frame's
+ * type, and the interface's own predicate (ieee80211_is_data_present) is not
+ * that question: it also requires the Protected bit to be clear.  Every frame
+ * arriving at this port has already been through the platform's software
+ * crypto - the tunnel carries finished MPDUs - so a CCMP data frame has
+ * IEEE80211_FC1_PROTECTED set and that predicate answers false.  In mac80211
+ * the crypto runs *after* the queue selection, so the predicate there never
+ * sees the bit; here the type alone is what decides.
+ */
+static inline bool
+lkpi80211_is_data_frame(__le16 fc)
+{
+
+	return (fc & cpu_to_le16(IEEE80211_FCTL_FTYPE)) ==
+	    cpu_to_le16(IEEE80211_FTYPE_DATA);
+}
+
 void
 lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
     struct ieee80211_sta *sta, struct sk_buff *skb)
@@ -3238,7 +3256,7 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	if (vif != NULL &&
 	    !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
-	    !ieee80211_is_data_present(fc)) {
+	    !lkpi80211_is_data_frame(fc)) {
 		/*
 		 * The management/control branches of ieee80211_get_txq
 		 * (tx.c:1319-1341): a frame that is not a data frame rides the
