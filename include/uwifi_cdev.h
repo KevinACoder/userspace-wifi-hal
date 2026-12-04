@@ -28,7 +28,7 @@
 
 #define UWIFI_CDEV_DEVICE	"/dev/uwifi"
 #define UWIFI_CDEV_MAGIC	0x46495755u	/* "UWIF" little-endian */
-#define UWIFI_CDEV_VERSION	1
+#define UWIFI_CDEV_VERSION	2
 #define UWIFI_CDEV_MAX_FRAME	2400u		/* legacy MPDU upper bound */
 #define UWIFI_CDEV_MAX_MSG	4096u		/* header + payload + frame */
 
@@ -67,6 +67,15 @@ enum uwifi_cdev_evt {
 	UWIFI_CDEV_EVT_STOP	= 0x89,
 	UWIFI_CDEV_EVT_BSS	= 0x8a,
 	UWIFI_CDEV_EVT_ECHO	= 0x8b,
+	/*
+	 * Version 2: the peer's negotiated capabilities.  The kernel's
+	 * net80211 node owns the rate set and the HT capabilities; the
+	 * userspace driver builds its firmware rate-adaptation table from
+	 * them.  Without this event the table is built from an empty station
+	 * and every data frame falls back to the basic rate.
+	 */
+	UWIFI_CDEV_EVT_STA_ADD	= 0x8c,
+	UWIFI_CDEV_EVT_STA_REMOVE = 0x8d,
 };
 
 /* TX flags. */
@@ -145,6 +154,28 @@ struct uwifi_cdev_bss {
 	uint16_t	aid;
 };
 
+/* Station flags carried in struct uwifi_cdev_sta. */
+#define UWIFI_CDEV_STA_F_HT	0x0001	/* HT negotiated with the peer */
+
+/*
+ * STA_ADD: the peer's negotiated capabilities, mirroring what mac80211 hands
+ * a driver through its station record.  `rates` is the legacy set in the
+ * encoding the userspace side's rate-adaptation table uses (bit 0 is
+ * 1 Mbit/s; bits 0..11 are the 802.11b/g rates); `ht_mcs` is the receive MCS
+ * bitmap already intersected with this side's own supported set.  STA_REMOVE
+ * carries only the MAC.
+ */
+struct uwifi_cdev_sta {
+	uint8_t		mac[6];
+	uint16_t	flags;		/* UWIFI_CDEV_STA_F_* */
+	uint16_t	aid;
+	uint16_t	rates;		/* mac80211 supp_rates bitmask */
+	uint16_t	ht_cap;		/* IEEE80211_HTCAP_* */
+	uint8_t		ht_param;	/* bits0-1 A-MPDU exp, 2-4 density */
+	uint8_t		reserved;
+	uint32_t	ht_mcs;		/* bit n = MCS n */
+};
+
 /* ECHO: test-only round trip; the kernel returns the same seq/data. */
 struct uwifi_cdev_echo {
 	uint32_t	seq;
@@ -165,6 +196,7 @@ _Static_assert(sizeof(struct uwifi_cdev_tx_done) == 16, "tx_done size");
 _Static_assert(sizeof(struct uwifi_cdev_chan) == 4, "chan size");
 _Static_assert(sizeof(struct uwifi_cdev_vif) == 12, "vif size");
 _Static_assert(sizeof(struct uwifi_cdev_bss) == 10, "bss size");
+_Static_assert(sizeof(struct uwifi_cdev_sta) == 20, "sta size");
 _Static_assert(sizeof(struct uwifi_cdev_echo) == 8, "echo size");
 #endif
 

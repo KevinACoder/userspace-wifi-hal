@@ -147,6 +147,28 @@ cdev_event_to_genl(const struct uwifi_cdev_event *ce,
 		ev->state = ce->state;
 		ev->aid = ce->aid;
 		return (1);
+	case UWIFI_CDEV_EVT_STA_ADD:
+		/*
+		 * The bridge's station-add consumer is the same one the FreeBSD
+		 * path drives: the negotiated capability set goes straight into
+		 * the driver's station record, so the firmware's rate-adaptation
+		 * table is built from the real peer.
+		 */
+		ev->cmd = UWIFI_EVT_STA_ADD;
+		memcpy(ev->mac, ce->mac, sizeof(ev->mac));
+		ev->aid = ce->aid;
+		ev->sta_rates = ce->sta_rates;
+		ev->ht_cap = (ce->sta_flags & UWIFI_CDEV_STA_F_HT) != 0 ?
+		    ce->ht_cap : 0;
+		ev->ht_mcs = (ce->sta_flags & UWIFI_CDEV_STA_F_HT) != 0 ?
+		    ce->ht_mcs : 0;
+		ev->ht_param = (ce->sta_flags & UWIFI_CDEV_STA_F_HT) != 0 ?
+		    ce->ht_param : 0;
+		return (1);
+	case UWIFI_CDEV_EVT_STA_REMOVE:
+		ev->cmd = UWIFI_EVT_STA_REMOVE;
+		memcpy(ev->mac, ce->mac, sizeof(ev->mac));
+		return (1);
 	case UWIFI_CDEV_EVT_ECHO:
 		/*
 		 * Test-only round trip.  The bridge has no case for it, so it

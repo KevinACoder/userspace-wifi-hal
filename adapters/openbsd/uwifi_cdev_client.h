@@ -72,7 +72,12 @@ struct uwifi_cdev_event {
 	uint64_t	cookie;		/* TX cookie */
 	uint16_t	rate;		/* TX: 0.5 Mbit/s units, 0 = auto */
 	uint16_t	tid;		/* TX: QoS traffic id */
-	uint16_t	aid;		/* BSS: association id */
+	uint16_t	aid;		/* BSS/STA: association id */
+	uint16_t	sta_flags;	/* STA: UWIFI_CDEV_STA_F_* */
+	uint16_t	sta_rates;	/* STA: mac80211 supp_rates bitmask */
+	uint16_t	ht_cap;		/* STA: IEEE80211_HTCAP_* */
+	uint32_t	ht_mcs;		/* STA: bit n = MCS n */
+	uint8_t		ht_param;	/* STA: A-MPDU exponent/density */
 	uint16_t	version;	/* ACK/NAK: kernel protocol version */
 	int32_t		err;		/* NAK: negative errno */
 	uint32_t	seq;		/* ECHO: sequence number */

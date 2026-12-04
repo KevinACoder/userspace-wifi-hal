@@ -174,6 +174,8 @@ static void	uwifi_evt_simple(struct uwifi_softc *, uint16_t);
 static void	uwifi_evt_chan(struct uwifi_softc *, uint16_t, u_int, u_int);
 static void	uwifi_evt_bss(struct uwifi_softc *, uint8_t, uint16_t);
 static void	uwifi_evt_vif(struct uwifi_softc *, uint8_t, const uint8_t *);
+static void	uwifi_evt_sta(struct uwifi_softc *, uint16_t,
+		    const struct ieee80211_node *);
 static void	uwifi_evt_nak(struct uwifi_softc *, int);
 static u_int	uwifi_chanfreq(const struct ieee80211_channel *);
 static uint8_t	uwifi_freq2chan(struct ieee80211com *, u_int);
@@ -338,6 +340,86 @@ uwifi_evt_vif(struct uwifi_softc *sc, uint8_t type, const uint8_t *mac)
 	    NULL, 0);
 }
 
+/*
+ * The peer's negotiated legacy rate set, in the bitmask the userspace
+ * driver's rate-adaptation table is indexed by: bit 0 is 1 Mbit/s, and bits
+ * 0..11 cover the 802.11b/g rates.  net80211 stores rates in 500 kbit/s units
+ * with the basic flag in the top bit; an unnamed rate is skipped, never
+ * guessed.
+ */
+static uint16_t
+uwifi_rates_to_mask(const struct ieee80211_rateset *rs)
+{
+	uint16_t mask = 0;
+	int i;
+
+	for (i = 0; i < rs->rs_nrates; i++) {
+		switch (rs->rs_rates[i] & IEEE80211_RATE_VAL) {
+		case 2:		mask |= 1U << 0;	break;	/* 1 Mbit/s */
+		case 4:		mask |= 1U << 1;	break;	/* 2 */
+		case 11:	mask |= 1U << 2;	break;	/* 5.5 */
+		case 22:	mask |= 1U << 3;	break;	/* 11 */
+		case 12:	mask |= 1U << 4;	break;	/* 6 */
+		case 18:	mask |= 1U << 5;	break;	/* 9 */
+		case 24:	mask |= 1U << 6;	break;	/* 12 */
+		case 36:	mask |= 1U << 7;	break;	/* 18 */
+		case 48:	mask |= 1U << 8;	break;	/* 24 */
+		case 72:	mask |= 1U << 9;	break;	/* 36 */
+		case 96:	mask |= 1U << 10;	break;	/* 48 */
+		case 108:	mask |= 1U << 11;	break;	/* 54 */
+		default:	break;
+		}
+	}
+	return (mask);
+}
+
+/*
+ * Tell the userspace driver about the peer.  In station mode the peer is the
+ * access point whose node net80211 negotiated the association with, and that
+ * node owns the rate set and the HT capabilities the sender has to respect.
+ * The event is emitted when the interface reaches RUN and replayed when a
+ * daemon reconnects; the userspace side builds its firmware rate-adaptation
+ * table from it, so a missing event means every data frame falls back to the
+ * basic rate.
+ */
+static void
+uwifi_evt_sta(struct uwifi_softc *sc, uint16_t cmd,
+    const struct ieee80211_node *ni)
+{
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct uwifi_cdev_sta sta;
+	uint32_t mcs = 0;
+	uint16_t flags = 0;
+	int i;
+
+	if (ni == NULL)
+		return;
+	memset(&sta, 0, sizeof(sta));
+	IEEE80211_ADDR_COPY(sta.mac, ni->ni_macaddr);
+	sta.aid = htole16(ni->ni_associd & 0x3fff);
+	sta.rates = htole16(uwifi_rates_to_mask(&ni->ni_rates));
+	if ((cmd == UWIFI_CDEV_EVT_STA_ADD) &&
+	    (ni->ni_flags & IEEE80211_NODE_HT) != 0) {
+		/*
+		 * Only offer what this side can send: the peer advertises its
+		 * own receive set, which on a wider radio includes streams this
+		 * one does not have.  The intersection keeps the firmware's
+		 * table inside the local capability.
+		 */
+		for (i = 0; i < 32; i++)
+			if (isset(ni->ni_rxmcs, i) && isset(ic->ic_sup_mcs, i))
+				mcs |= 1U << i;
+		if (mcs != 0) {
+			flags |= UWIFI_CDEV_STA_F_HT;
+			sta.ht_cap = htole16(ni->ni_htcaps);
+			sta.ht_param = ni->ni_ampdu_param;
+			sta.ht_mcs = htole32(mcs);
+		}
+	}
+	sta.flags = htole16(flags);
+	(void)uwifi_evt(sc, cmd, &sta, sizeof(sta), NULL, 0);
+}
+
 static void
 uwifi_evt_nak(struct uwifi_softc *sc, int error)
 {
@@ -397,6 +479,15 @@ uwifi_txrate(const struct ieee80211_node *ni)
 	int idx;
 
 	if (ni == NULL || ni->ni_rates.rs_nrates == 0)
+		return (0);
+	/*
+	 * An HT node's ni_txrate is an MCS index (or an index into the 11n
+	 * rate set), not an index into the legacy set: mapping it through
+	 * ni_rates would hand the radio a rate the peer never negotiated.
+	 * Zero means "let the firmware's rate adaptation decide", which is
+	 * what the station's own chosen rate is here.
+	 */
+	if ((ni->ni_flags & IEEE80211_NODE_HT) != 0)
 		return (0);
 	idx = ni->ni_txrate;
 	if (idx < 0)
@@ -477,23 +568,47 @@ uwifiattach(int count)
 	ic = &sc->sc_ic;
 
 	/*
-	 * Static configuration: a 2.4 GHz legacy 802.11b/g station.  No HT
-	 * and no QoS: the userspace radio is a single legacy MPDU at a time
-	 * pipe and 11n aggregation is a separate axis.
+	 * Static configuration: a 2.4 GHz 802.11b/g/n station.  HT is 20 MHz
+	 * single-stream without aggregation or QoS: the userspace radio sends
+	 * one MPDU at a time, and A-MPDU is a separate axis (it needs the
+	 * block-ack contract, which this wire version does not carry).
 	 */
 	ic->ic_phytype = IEEE80211_T_OFDM;
 	ic->ic_opmode = IEEE80211_M_STA;
 	ic->ic_state = IEEE80211_S_INIT;
 	ic->ic_caps = IEEE80211_C_SHPREAMBLE | IEEE80211_C_SHSLOT |
 	    IEEE80211_C_WEP | IEEE80211_C_RSN;
+	/*
+	 * HT capabilities are the HT Capabilities element's own bits: short
+	 * guard interval on 20 MHz and spatial multiplexing disabled (this
+	 * radio transmits from all its chains).  The MCS set is one spatial
+	 * stream (MCS 0..7); A-MPDU parameters stay zero because no
+	 * aggregation is offered.
+	 */
+	ic->ic_htcaps = IEEE80211_HTCAP_SGI20 |
+	    (IEEE80211_HTCAP_SMPS_DIS << IEEE80211_HTCAP_SMPS_SHIFT);
+	ic->ic_htxcaps = 0;
+	ic->ic_txbfcaps = 0;
+	ic->ic_aselcaps = 0;
+	ic->ic_ampdu_params = 0;
+	ic->ic_sup_mcs[0] = 0xff;
+	ic->ic_tx_mcs_set = IEEE80211_TX_MCS_SET_DEFINED;
 	ic->ic_sup_rates[IEEE80211_MODE_11B] = ieee80211_std_rateset_11b;
 	ic->ic_sup_rates[IEEE80211_MODE_11G] = ieee80211_std_rateset_11g;
 	for (i = 1; i <= 14; i++) {
 		ic->ic_channels[i].ic_freq =
 		    ieee80211_ieee2mhz(i, IEEE80211_CHAN_2GHZ);
+		/*
+		 * IEEE80211_CHAN_HT is what makes this an 11n interface at
+		 * all: ieee80211_attach() derives the 11N mode from the
+		 * channel set, and the mode is what enables HT negotiation
+		 * and F_HTON.  Without the flag the driver advertises HT
+		 * capabilities that net80211 never uses.
+		 */
 		ic->ic_channels[i].ic_flags =
 		    IEEE80211_CHAN_CCK | IEEE80211_CHAN_OFDM |
-		    IEEE80211_CHAN_DYN | IEEE80211_CHAN_2GHZ;
+		    IEEE80211_CHAN_DYN | IEEE80211_CHAN_2GHZ |
+		    IEEE80211_CHAN_HT;
 	}
 
 	ifp->if_softc = sc;
@@ -1061,6 +1176,7 @@ uwifi_cfg_task(void *arg)
 		uwifi_evt_chan(sc, UWIFI_CDEV_EVT_SET_CHANNEL, freq, 0);
 	switch (ic->ic_state) {
 	case IEEE80211_S_RUN:
+		uwifi_evt_sta(sc, UWIFI_CDEV_EVT_STA_ADD, ic->ic_bss);
 		uwifi_evt_bss(sc, UWIFI_CDEV_STATE_RUN,
 		    (uint16_t)(ic->ic_bss->ni_associd & 0x3fff));
 		break;
@@ -1415,6 +1531,7 @@ uwifi_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 	switch (nstate) {
 	case IEEE80211_S_INIT:
 		uwifi_evt_bss(sc, 0, 0);
+		uwifi_evt_sta(sc, UWIFI_CDEV_EVT_STA_REMOVE, ic->ic_bss);
 		break;
 	case IEEE80211_S_AUTH:
 	case IEEE80211_S_RUN:
@@ -1422,9 +1539,16 @@ uwifi_newstate(struct ieee80211com *ic, enum ieee80211_state nstate, int arg)
 		if (freq != 0)
 			uwifi_evt_chan(sc, UWIFI_CDEV_EVT_SET_CHANNEL, freq,
 			    0);
-		if (nstate == IEEE80211_S_RUN)
+		if (nstate == IEEE80211_S_RUN) {
+			/*
+			 * The peer's capabilities first, then the association:
+			 * the userspace driver's station record has to exist
+			 * before the first frame that names it goes down.
+			 */
+			uwifi_evt_sta(sc, UWIFI_CDEV_EVT_STA_ADD, ic->ic_bss);
 			uwifi_evt_bss(sc, UWIFI_CDEV_STATE_RUN,
 			    (uint16_t)(ic->ic_bss->ni_associd & 0x3fff));
+		}
 		break;
 	default:
 		break;

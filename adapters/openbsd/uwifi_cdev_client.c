@@ -131,6 +131,10 @@ uwifi_cdev_payload_size(uint16_t type)
 		return (0);
 	case UWIFI_CDEV_EVT_BSS:
 		return (sizeof(struct uwifi_cdev_bss));
+	case UWIFI_CDEV_EVT_STA_ADD:
+		return (sizeof(struct uwifi_cdev_sta));
+	case UWIFI_CDEV_EVT_STA_REMOVE:
+		return (6);	/* the peer's MAC address */
 	case UWIFI_CDEV_EVT_ECHO:
 		return (sizeof(struct uwifi_cdev_echo));
 	default:
@@ -168,6 +172,8 @@ cdev_is_event_type(uint16_t type)
 	case UWIFI_CDEV_EVT_START:
 	case UWIFI_CDEV_EVT_STOP:
 	case UWIFI_CDEV_EVT_BSS:
+	case UWIFI_CDEV_EVT_STA_ADD:
+	case UWIFI_CDEV_EVT_STA_REMOVE:
 	case UWIFI_CDEV_EVT_ECHO:
 		return (1);
 	default:
@@ -429,6 +435,22 @@ cdev_decode_event(const struct uwifi_cdev_msg *msg, struct uwifi_cdev_event *ev)
 		ev->aid = le16toh(bss.aid);
 		break;
 	}
+	case UWIFI_CDEV_EVT_STA_ADD: {
+		struct uwifi_cdev_sta sta;
+
+		memcpy(&sta, msg->payload, sizeof(sta));
+		memcpy(ev->mac, sta.mac, sizeof(ev->mac));
+		ev->aid = le16toh(sta.aid);
+		ev->sta_flags = le16toh(sta.flags);
+		ev->sta_rates = le16toh(sta.rates);
+		ev->ht_cap = le16toh(sta.ht_cap);
+		ev->ht_mcs = le32toh(sta.ht_mcs);
+		ev->ht_param = sta.ht_param;
+		break;
+	}
+	case UWIFI_CDEV_EVT_STA_REMOVE:
+		memcpy(ev->mac, msg->payload, sizeof(ev->mac));
+		break;
 	case UWIFI_CDEV_EVT_ACK: {
 		struct uwifi_cdev_ack ack;
 

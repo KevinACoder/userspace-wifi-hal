@@ -37,7 +37,7 @@ mac80211 → 驱动），三列是 vif 类型：
 | 入口（census 名） | STA | AP | MON | 说明 |
 |---|---|---|---|---|
 | `tx`（驱动 .tx） | ✅ | ✅ | ✅ | 管理帧/无队列帧的 mac80211 回退路径 |
-| `txq`（`lkpi80211_tx` → txq 引擎） | ✅ | ✅ | N/A | v4 起桥对所有帧调用接口选择；数据帧进 per-TID txq、驱动 `wake_tx_queue` 排空。板端 census `txq=887`/`tx=838` |
+| `txq`（`lkpi80211_tx` → txq 引擎） | ✅ | ✅ | N/A | v4 起桥对所有帧调用接口选择；数据帧进 per-TID txq、驱动 `wake_tx_queue` 排空。板端 census `txq=887`/`tx=838`。**OpenBSD cdev 端口例外**：该传输上队列路由每帧多出毫秒级等待（实测，入口语句本身是微秒级），默认只有管理帧走 `txq`，数据帧走 `tx`（`UWIFI_TXQ_DATA_DEFAULT=0`，`UWIFI_BRIDGE_TXQ_DATA=1` 可切回）；开 A-MPDU 时必须回到本行语义 |
 | `ampdu_action` | ✅ | ✅ | N/A | v4 起由 BA 事件驱动（START/OPERATIONAL/STOP/RX_*）；NAK 无驱动动作。板端 census `ampdu_action=21`，空口见 AP 发起的 ADDBA（见 run README §5.3） |
 | 每帧 `IEEE80211_TX_CTL_AMPDU` | 🟡 | 🟡 | N/A | 来自平台 `M_AMPDU_MPDU` → `UWIFI_TX_F_AMPDU` |
 | `ieee80211_start_tx_ba_session`（驱动发起 BA） | 🟡 | 🟡 | N/A | 经 `lkpi80211_set_ba_cbs` → `BA_START` 命令 → `ieee80211_ampdu_request()`；绕过 net80211 的 pps 阈值（BE=64 pps 正是 AP 49 fps 过不去的那道门） |
@@ -51,7 +51,7 @@ mac80211 → 驱动），三列是 vif 类型：
 
 | 入口（census 名） | STA | AP | MON | 说明 |
 |---|---|---|---|---|
-| `sta_add` / `sta_caps` / `sta_assoc` / `sta_authorized` | ✅ | ✅ | N/A | STA 的对端是 AP；AP 的每个客户端一条 |
+| `sta_add` / `sta_caps` / `sta_assoc` / `sta_authorized` | ✅ | ✅ | N/A | STA 的对端是 AP；AP 的每个客户端一条。OpenBSD cdev 端口由 wire v2 的 `STA_ADD`（rates/HT caps/MCS/AID）驱动，节点来自内核 net80211 |
 | `sta_deauthorized` / `sta_remove` / `sta_free` | ✅ | ✅ | N/A | |
 | 每 STA/TID BA 镜像 | ✅ | ✅ | N/A | `ampdu_action` 阶梯 + `RTW_TXQ_AMPDU`；STA_REMOVE/AP_STOP 时补发 STOP 事件（内核 `uwifi_evt_ba_stop_all`） |
 
@@ -59,6 +59,7 @@ mac80211 → 驱动），三列是 vif 类型：
 
 | 项 | 状态 | 说明 |
 |---|---|---|
+| cdev 协议（OpenBSD） | ✅ v2 | `STA_ADD`/`STA_REMOVE` 事件与 `struct uwifi_cdev_sta`；ATTACH 双侧校验版本 |
 | genl 协议 | ✅ v4 | 新 TX flag `AMPDU`、attr `TID`、事件 `BA/APCFG/AP_STOP/BEACON`、命令 `BA_START` |
 | 版本校验 | ✅ | 内核 `uwifi_genl_attach` 比对 `genlmsghdr.version`，不匹配 `EPROTO` 拒绝（netlink 核心不做这层检查） |
 | op census | ✅ | `lkpi80211_ops_census_dump()`，SIGUSR1/退出打印 |

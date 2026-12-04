@@ -50,6 +50,8 @@ Kernel to userspace, and the shape the bridge sees:
 | `UWIFI_CDEV_EVT_START` | `UWIFI_EVT_START` | none |
 | `UWIFI_CDEV_EVT_STOP` | `UWIFI_EVT_STOP` | none |
 | `UWIFI_CDEV_EVT_BSS` | `UWIFI_EVT_BSS` | bssid, state, aid |
+| `UWIFI_CDEV_EVT_STA_ADD` | `UWIFI_EVT_STA_ADD` | mac, aid, flags, legacy rate bitmask, HT capabilities/MCS/A-MPDU parameter (wire v2) |
+| `UWIFI_CDEV_EVT_STA_REMOVE` | `UWIFI_EVT_STA_REMOVE` | the peer's MAC (wire v2) |
 | `UWIFI_CDEV_EVT_ECHO` | `UWIFI_EVT_UNSPEC` | frame/frame_len, cookie = sequence; no bridge consumer, self-test only |
 | `UWIFI_CDEV_EVT_ACK` / `NAK` | consumed by ATTACH | version/mac, or error/version; never forwarded |
 
@@ -62,10 +64,15 @@ opmode 1 (station) is identical on both sides, 0/3 (IBSS/AHDEMO) become
 aliases for hostap and monitor.  A type the adapter does not expose is counted in
 `skipped` and dropped; the framing continues.
 
-The initial protocol does not carry the later FreeBSD event kinds
-(`STA_ADD`/`STA_REMOVE`, `BA`, `APCFG`, `AP_STOP`, `BEACON`); they are not
-produced by the OpenBSD kernel side and the bridge handles their absence
-through its existing `default` case.
+Version 2 carries the peer's negotiated capabilities (`STA_ADD` /
+`STA_REMOVE`): the kernel's net80211 node owns the rate set and the HT
+capabilities, and the userspace driver builds its firmware rate-adaptation
+table from the event, exactly as it does on the FreeBSD path.  The remaining
+FreeBSD generation is not produced by the OpenBSD kernel side (`BA`, `APCFG`,
+`AP_STOP`, `BEACON` - no aggregation, no access point); the bridge handles
+their absence through its existing `default` case.  The version appears in
+both the header and the ATTACH handshake, so a mixed kernel/daemon pair is
+refused instead of misread.
 
 ## Reassembly and counters
 

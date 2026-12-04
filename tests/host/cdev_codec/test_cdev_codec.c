@@ -55,12 +55,12 @@ check_rc(long long got, long long want, const char *what)
  */
 static const uint8_t golden_attach[26] = {
 	0x55, 0x57, 0x49, 0x46,		/* magic "UWIF" little-endian */
-	0x01, 0x00,			/* protocol version */
+	0x02, 0x00,			/* protocol version */
 	0x01, 0x00,			/* type: UWIFI_CDEV_CMD_ATTACH */
 	0x1a, 0x00, 0x00, 0x00,		/* len: 16 + 10 */
 	0x00, 0x00,			/* flags */
 	0x00, 0x00,			/* reserved */
-	0x01, 0x00,			/* attach version */
+	0x02, 0x00,			/* attach version */
 	0x66, 0x55, 0x44, 0x33, 0x22, 0x11,	/* mac */
 	0x00, 0x10,			/* max_msg 4096 */
 };
@@ -124,7 +124,7 @@ test_constants(void)
 	check(offsetof(struct uwifi_cdev_hdr, reserved) == 14,
 	    "reserved offset");
 	check(UWIFI_CDEV_MAGIC == 0x46495755u, "magic value");
-	check(UWIFI_CDEV_VERSION == 1, "protocol version");
+	check(UWIFI_CDEV_VERSION == 2, "protocol version");
 	check(UWIFI_CDEV_MAX_MSG == 4096, "maximum message size");
 	check(UWIFI_CDEV_MAX_FRAME == 2400, "maximum frame size");
 
@@ -162,6 +162,10 @@ test_constants(void)
 	    "bss payload size");
 	check(uwifi_cdev_payload_size(UWIFI_CDEV_EVT_ECHO) == 8,
 	    "echo event payload size");
+	check(uwifi_cdev_payload_size(UWIFI_CDEV_EVT_STA_ADD) == 20,
+	    "sta add payload size");
+	check(uwifi_cdev_payload_size(UWIFI_CDEV_EVT_STA_REMOVE) == 6,
+	    "sta remove payload size");
 	check(uwifi_cdev_payload_size(0x1234) == SIZE_MAX,
 	    "unknown type has no fixed payload");
 }
@@ -311,6 +315,52 @@ test_round_trips(void)
 		check(peek16(msg.payload, 8) == 7, "bss aid");
 	}
 
+	/* STA_ADD: the peer's negotiated capabilities. */
+	{
+		struct uwifi_cdev_sta sta;
+
+		memset(&sta, 0, sizeof(sta));
+		sta.mac[0] = 0xfc;
+		sta.mac[5] = 0x11;
+		sta.flags = htole16(UWIFI_CDEV_STA_F_HT);
+		sta.aid = htole16(9);
+		sta.rates = htole16(0x033f);
+		sta.ht_cap = htole16(0x002c);
+		sta.ht_param = 0x17;
+		sta.ht_mcs = htole32(0xff);
+		n = uwifi_cdev_msg_build(buf, sizeof(buf),
+		    UWIFI_CDEV_EVT_STA_ADD, 0, &sta, sizeof(sta), NULL, 0);
+		check_rc(n, 16 + 20, "build sta");
+		check_rc(uwifi_cdev_msg_parse(buf, (size_t)n, &msg), n,
+		    "parse sta");
+		check(msg.type == UWIFI_CDEV_EVT_STA_ADD, "sta type");
+		check(msg.payload_len == 20, "sta payload length");
+		check(msg.payload[0] == 0xfc && msg.payload[5] == 0x11,
+		    "sta mac bytes");
+		check(peek16(msg.payload, 6) == UWIFI_CDEV_STA_F_HT,
+		    "sta flags");
+		check(peek16(msg.payload, 8) == 9, "sta aid");
+		check(peek16(msg.payload, 10) == 0x033f, "sta rates");
+		check(peek16(msg.payload, 12) == 0x002c, "sta ht cap");
+		check(msg.payload[14] == 0x17, "sta ht param");
+		check(peek32(msg.payload, 16) == 0xff, "sta ht mcs");
+	}
+
+	/* STA_REMOVE carries the MAC alone. */
+	{
+		uint8_t mac[6] = { 0xfc, 0x22, 0x1c, 0x40, 0x2e, 0xa8 };
+
+		n = uwifi_cdev_msg_build(buf, sizeof(buf),
+		    UWIFI_CDEV_EVT_STA_REMOVE, 0, mac, sizeof(mac), NULL, 0);
+		check_rc(n, 16 + 6, "build sta remove");
+		check_rc(uwifi_cdev_msg_parse(buf, (size_t)n, &msg), n,
+		    "parse sta remove");
+		check(msg.type == UWIFI_CDEV_EVT_STA_REMOVE, "sta remove type");
+		check(msg.payload_len == 6, "sta remove payload length");
+		check(memcmp(msg.payload, mac, sizeof(mac)) == 0,
+		    "sta remove mac");
+	}
+
 	/* ECHO event with data. */
 	{
 		struct uwifi_cdev_echo echo;
@@ -442,12 +492,12 @@ test_rejects(void)
 	{
 		uint8_t payload[4] = { 1, 2, 3, 4 };
 
-		n = uwifi_cdev_msg_build(buf, sizeof(buf), 0x8c, 0, payload,
+		n = uwifi_cdev_msg_build(buf, sizeof(buf), 0x9f, 0, payload,
 		    sizeof(payload), NULL, 0);
 		check_rc(n, 20, "build unknown type");
 		check_rc(uwifi_cdev_msg_parse(buf, (size_t)n, &msg), n,
 		    "parse unknown type");
-		check(msg.type == 0x8c, "unknown type kept");
+		check(msg.type == 0x9f, "unknown type kept");
 		check(msg.payload_len == 4 && msg.frame_len == 0,
 		    "unknown type payload");
 		check(memcmp(msg.payload, payload, sizeof(payload)) == 0,
