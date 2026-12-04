@@ -14,6 +14,7 @@
 #include "debug.h"
 #include "wow.h"
 #include "sar.h"
+#include "lkpi_txlat.h"
 
 static void rtw_ops_tx(struct ieee80211_hw *hw,
 		       struct ieee80211_tx_control *control,
@@ -34,7 +35,6 @@ static void rtw_ops_wake_tx_queue(struct ieee80211_hw *hw,
 {
 	struct rtw_dev *rtwdev = hw->priv;
 	struct rtw_txq *rtwtxq = (struct rtw_txq *)txq->drv_priv;
-
 	if (!test_bit(RTW_FLAG_RUNNING, rtwdev->flags))
 		return;
 
@@ -44,10 +44,15 @@ static void rtw_ops_wake_tx_queue(struct ieee80211_hw *hw,
 	spin_unlock_bh(&rtwdev->txq_lock);
 
 	/* ensure to dequeue EAPOL (4/4) at the right time */
-	if (txq->ac == IEEE80211_AC_VO)
+	if (txq->ac == IEEE80211_AC_VO) {
 		__rtw_tx_work(rtwdev);
-	else
+	} else {
+		/* UWIFI_HAL_VERBOSE: stamp the wake so the worker can say how
+		 * long the queue handoff took. */
+		if (rtw_debug_verbose && rtw_debug_wq_pending_ns == 0)
+			rtw_debug_wq_pending_ns = lkpi_txlat_now_ns();
 		queue_work(rtwdev->tx_wq, &rtwdev->tx_work);
+	}
 }
 
 static int rtw_ops_start(struct ieee80211_hw *hw)

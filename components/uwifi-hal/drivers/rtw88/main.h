@@ -85,6 +85,19 @@ extern u32 rtw_debug_data_macid[64];
  * "the USB receive lane is the wall". */
 extern u32 rtw_debug_rx_desc_n;
 extern u32 rtw_debug_rx_desc_rate[64];
+/* Diagnostic (UWIFI_HAL_VERBOSE): transmit wake/work timing.  The gap between
+ * the bridge's wake_tx_queue call and the driver's work starting is the part
+ * of the handoff the per-frame latency histogram cannot see; busy is how long
+ * the worker runs per batch.  This separates "the queueing delay is the
+ * workqueue handoff" from "the worker itself is slow". */
+extern u32 rtw_debug_wq_runs;
+extern u32 rtw_debug_wq_frames;
+extern u64 rtw_debug_wq_wake_ns_sum;
+extern u64 rtw_debug_wq_wake_ns_max;
+extern u64 rtw_debug_wq_busy_ns_sum;
+extern u64 rtw_debug_wq_busy_ns_max;
+extern u64 rtw_debug_wq_pending_ns;
+
 /* Port transport tuning (UWIFI_USB_TX_BATCH, microseconds): coalescing window
  * before a transmit URB is built so one transfer can carry several frames.
  * 0 (default) keeps the upstream immediate one-frame behaviour. */

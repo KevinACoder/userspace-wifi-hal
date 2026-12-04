@@ -31,7 +31,10 @@ struct lkpi_txlat_histo {
 };
 
 enum lkpi_txlat_hist {
-	H_REQ_PUSH = 0,
+	H_REQ_TXENTER = 0,
+	H_TXENTER_ENQ,
+	H_ENQ_PUSH,
+	H_REQ_PUSH,
 	H_PUSH_SUBMIT,
 	H_SUBMIT_URB,
 	H_URB_REPORT,
@@ -40,7 +43,14 @@ enum lkpi_txlat_hist {
 };
 
 static const char *const lkpi_txlat_names[H_TOTAL] = {
-	"req_push", "push_submit", "submit_urb", "urb_report", "req_done"
+	"req_txenter",
+	"txenter_enq",
+	"enq_push",
+	"req_push",
+	"push_submit",
+	"submit_urb",
+	"urb_report",
+	"req_done",
 };
 
 static struct lkpi_txlat_histo lkpi_txlat_h[H_TOTAL];
@@ -54,7 +64,7 @@ static struct {
 
 static int lkpi_txlat_on;
 
-static u64
+u64
 lkpi_txlat_now_ns(void)
 {
 #if defined(__linux__) || defined(__FreeBSD__) || defined(__OpenBSD__)
@@ -191,7 +201,22 @@ lkpi_txlat_finish(struct sk_buff *skb)
 		return;
 	}
 	now = lkpi_txlat_now_ns();
-	if (rec->t[LKPI_TXLAT_REQUEST] != 0 && now > rec->t[LKPI_TXLAT_REQUEST])
+	if (rec->t[LKPI_TXLAT_REQUEST] != 0 &&
+	    rec->t[LKPI_TXLAT_TXENTER] != 0 &&
+	    rec->t[LKPI_TXLAT_TXENTER] > rec->t[LKPI_TXLAT_REQUEST])
+		lkpi_txlat_add(H_REQ_TXENTER,
+		    rec->t[LKPI_TXLAT_TXENTER] - rec->t[LKPI_TXLAT_REQUEST]);
+	if (rec->t[LKPI_TXLAT_TXENTER] != 0 &&
+	    rec->t[LKPI_TXLAT_ENQ] != 0 &&
+	    rec->t[LKPI_TXLAT_ENQ] > rec->t[LKPI_TXLAT_TXENTER])
+		lkpi_txlat_add(H_TXENTER_ENQ,
+		    rec->t[LKPI_TXLAT_ENQ] - rec->t[LKPI_TXLAT_TXENTER]);
+	if (rec->t[LKPI_TXLAT_ENQ] != 0 &&
+	    rec->t[LKPI_TXLAT_PUSH] != 0 &&
+	    rec->t[LKPI_TXLAT_PUSH] > rec->t[LKPI_TXLAT_ENQ])
+		lkpi_txlat_add(H_ENQ_PUSH,
+		    rec->t[LKPI_TXLAT_PUSH] - rec->t[LKPI_TXLAT_ENQ]);
+	now = lkpi_txlat_now_ns();	if (rec->t[LKPI_TXLAT_REQUEST] != 0 && now > rec->t[LKPI_TXLAT_REQUEST])
 		lkpi_txlat_add(H_REQ_DONE, now - rec->t[LKPI_TXLAT_REQUEST]);
 	if (rec->t[LKPI_TXLAT_REQUEST] != 0 &&
 	    rec->t[LKPI_TXLAT_PUSH] != 0 &&

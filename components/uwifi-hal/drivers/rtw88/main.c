@@ -130,6 +130,13 @@ u32 rtw_debug_data_rateid[16];
 u32 rtw_debug_data_macid[64];
 u32 rtw_debug_rx_desc_n;
 u32 rtw_debug_rx_desc_rate[64];
+u32 rtw_debug_wq_runs;
+u32 rtw_debug_wq_frames;
+u64 rtw_debug_wq_wake_ns_sum;
+u64 rtw_debug_wq_wake_ns_max;
+u64 rtw_debug_wq_busy_ns_sum;
+u64 rtw_debug_wq_busy_ns_max;
+u64 rtw_debug_wq_pending_ns;
 
 /* Called from the daemon's stats dump (SIGUSR1) while a test is running. */
 void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
@@ -176,6 +183,26 @@ void rtw_debug_dump_stats(struct rtw_dev *rtwdev)
 	}
 	memset(rtw_debug_rx_desc_rate, 0, sizeof(rtw_debug_rx_desc_rate));
 	rtw_debug_rx_desc_n = 0;
+	/* Transmit handoff: how long a queued frame waited for the driver's
+	 * tx worker, and how long that worker ran per batch. */
+	rtw_info(rtwdev, "txwq runs=%u frames=%u wake_avg_us=%llu "
+		 "wake_max_us=%llu busy_avg_us=%llu busy_max_us=%llu\n",
+		 rtw_debug_wq_runs, rtw_debug_wq_frames,
+		 rtw_debug_wq_runs != 0 ?
+		 (unsigned long long)(rtw_debug_wq_wake_ns_sum /
+		 rtw_debug_wq_runs / 1000u) : 0ULL,
+		 (unsigned long long)(rtw_debug_wq_wake_ns_max / 1000u),
+		 rtw_debug_wq_runs != 0 ?
+		 (unsigned long long)(rtw_debug_wq_busy_ns_sum /
+		 rtw_debug_wq_runs / 1000u) : 0ULL,
+		 (unsigned long long)(rtw_debug_wq_busy_ns_max / 1000u));
+	rtw_debug_wq_runs = 0;
+	rtw_debug_wq_frames = 0;
+	rtw_debug_wq_wake_ns_sum = 0;
+	rtw_debug_wq_wake_ns_max = 0;
+	rtw_debug_wq_busy_ns_sum = 0;
+	rtw_debug_wq_busy_ns_max = 0;
+	rtw_debug_wq_pending_ns = 0;
 }
 EXPORT_SYMBOL(rtw_debug_mask);
 /* EDCCA is enabled during normal behavior. For debugging purpose in

@@ -48,6 +48,8 @@
 #include <net/cfg80211.h>
 
 #include "linuxkpi_80211.h"
+#include <stdio.h>
+#include "lkpi_txlat.h"
 #include "linuxkpi_txq.h"
 #include "lkpi_census.h"
 #include "lkpi_tcp_trace.h"
@@ -1931,6 +1933,39 @@ static unsigned long lkpi_ops_calls[LKPI_OP_MAX];
 #define LKPI_OP_TICK(id) \
 	__atomic_add_fetch(&lkpi_ops_calls[LKPI_OP_##id], 1, __ATOMIC_RELAXED)
 
+/*
+ * Transmit handoff spans (diagnostic, printed with the ops table on SIGUSR1).
+ * The frame's own latency histogram starts at the bridge entry; these spans
+ * say where inside lkpi80211_tx() the time goes: the txq enqueue (the engine
+ * lock), the schedule step, and the driver's wake_tx_queue op.  Two clock
+ * reads per frame; printed only, never in a decision.
+ */
+static u64 lkpi_tx_dbg_n;
+static u64 lkpi_tx_dbg_enq_sum, lkpi_tx_dbg_enq_max;
+static u64 lkpi_tx_dbg_sched_sum, lkpi_tx_dbg_sched_max;
+static u64 lkpi_tx_dbg_wake_sum, lkpi_tx_dbg_wake_max;
+
+static void
+lkpi80211_tx_span_dump(void)
+{
+	u64 n = lkpi_tx_dbg_n;
+
+	lkpi_printf(ULOG_INFO_LEVEL, "txspan n=%llu enq_avg_us=%llu "
+	    "enq_max_us=%llu sched_avg_us=%llu sched_max_us=%llu "
+	    "wake_avg_us=%llu wake_max_us=%llu\n",
+	    (unsigned long long)n,
+	    (unsigned long long)(n != 0 ? lkpi_tx_dbg_enq_sum / n / 1000u : 0),
+	    (unsigned long long)(lkpi_tx_dbg_enq_max / 1000u),
+	    (unsigned long long)(n != 0 ? lkpi_tx_dbg_sched_sum / n / 1000u : 0),
+	    (unsigned long long)(lkpi_tx_dbg_sched_max / 1000u),
+	    (unsigned long long)(n != 0 ? lkpi_tx_dbg_wake_sum / n / 1000u : 0),
+	    (unsigned long long)(lkpi_tx_dbg_wake_max / 1000u));
+	lkpi_tx_dbg_n = 0;
+	lkpi_tx_dbg_enq_sum = lkpi_tx_dbg_enq_max = 0;
+	lkpi_tx_dbg_sched_sum = lkpi_tx_dbg_sched_max = 0;
+	lkpi_tx_dbg_wake_sum = lkpi_tx_dbg_wake_max = 0;
+}
+
 void
 lkpi80211_ops_census_dump(void)
 {
@@ -1945,6 +1980,7 @@ lkpi80211_ops_census_dump(void)
 		lkpi_printf(ULOG_INFO_LEVEL, "ops-census: %s=%lu\n",
 		    lkpi_ops_names[i],
 		    __atomic_load_n(&lkpi_ops_calls[i], __ATOMIC_RELAXED));
+	lkpi80211_tx_span_dump();
 }
 
 int
@@ -2937,6 +2973,7 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		return;
 	ctx = LKPI80211_CTX(hw);
 	lkpi_tx_ctx = ctx;
+	lkpi_txlat_mark_present(skb, LKPI_TXLAT_TXENTER);
 	if (skb->len >= 500) {
 		static unsigned trace_n;
 
@@ -3116,9 +3153,35 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			    skb->len, skb_headroom(skb), hw->extra_tx_headroom);
 		}
 	}
-	if (lkpi_txq_enqueue(txq, skb) != 0) {
-		lkpi_skb_free(skb);
-		return;
+	lkpi_txlat_mark_present(skb, LKPI_TXLAT_ENQ);
+	{
+		u64 t0 = lkpi_txlat_now_ns();
+		if (lkpi_txq_enqueue(txq, skb) != 0) {
+			lkpi_skb_free(skb);
+			return;
+		}
+		{
+			u64 t1 = lkpi_txlat_now_ns();
+			ieee80211_schedule_txq(hw, txq);
+			{
+				u64 t2 = lkpi_txlat_now_ns();
+				u64 d;
+				ctx->ops->wake_tx_queue(hw, txq);
+				d = lkpi_txlat_now_ns() - t2;
+				lkpi_tx_dbg_n++;
+				lkpi_tx_dbg_wake_sum += d;
+				if (d > lkpi_tx_dbg_wake_max)
+					lkpi_tx_dbg_wake_max = d;
+				d = t2 - t1;
+				lkpi_tx_dbg_sched_sum += d;
+				if (d > lkpi_tx_dbg_sched_max)
+					lkpi_tx_dbg_sched_max = d;
+				d = t1 - t0;
+				lkpi_tx_dbg_enq_sum += d;
+				if (d > lkpi_tx_dbg_enq_max)
+					lkpi_tx_dbg_enq_max = d;
+			}
+		}
 	}
 	{
 		static unsigned bc;
@@ -3128,10 +3191,11 @@ lkpi80211_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			lkpi_printf(ULOG_ERROR_LEVEL, "BC: port queued\n");
 		}
 	}
-	/* schedule_and_wake_txq (tx.c:1650-1661): the queue joins its access
-	 * category's list, then the driver is told to come and drain it */
-	ieee80211_schedule_txq(hw, txq);
-	ctx->ops->wake_tx_queue(hw, txq);
+	/*
+	 * schedule_and_wake_txq (tx.c:1650-1661) ran above with the diagnostic
+	 * spans around it: the queue joins its access category's list, then the
+	 * driver is told to come and drain it.
+	 */
 }
 
 /*

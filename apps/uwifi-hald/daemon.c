@@ -195,6 +195,7 @@ uwifi_daemon_run(const char *fw_dir, const char *chip_name)
 			lkpi80211_ops_census_dump();
 			rtw_debug_dump_stats((struct rtw_dev *)hw->priv);
 			lkpi_txlat_print();
+			lkpi_txlat_reset();
 		}
 		uwifi_genl_bridge_poll(100);
 	}

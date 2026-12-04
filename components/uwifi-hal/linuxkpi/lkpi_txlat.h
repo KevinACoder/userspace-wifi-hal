@@ -37,6 +37,8 @@
 
 enum lkpi_txlat_stage {
 	LKPI_TXLAT_REQUEST = 0,
+	LKPI_TXLAT_TXENTER,	/* entered the port's transmit handoff */
+	LKPI_TXLAT_ENQ,		/* about to hand the frame to the txq engine */
 	LKPI_TXLAT_PUSH,
 	LKPI_TXLAT_SUBMIT,
 	LKPI_TXLAT_URB_DONE,
@@ -62,6 +64,9 @@ struct lkpi_txlat_slot {
 _Static_assert(LKPI_TXLAT_SLOT_OFFSET + LKPI_TXLAT_SLOT_SIZE <=
 	sizeof(((struct sk_buff *)0)->cb),
 	"the transmit timeline must fit in the skb control block");
+
+/* the monotonic nanosecond clock the timeline uses (POSIX builds) */
+u64 lkpi_txlat_now_ns(void);
 
 void	lkpi_txlat_enable(unsigned int on);
 int	lkpi_txlat_enabled(void);

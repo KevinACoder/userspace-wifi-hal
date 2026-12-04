@@ -102,6 +102,7 @@ struct uwifi_bridge {
 	 * keep it: the completion-reaper attribution showed the reaper depends
 	 * on the report path there).
 	 */
+	int			use_txq;	/* 0 = hand data to .tx directly */
 	int			tx_status_data;
 	/*
 	 * Whether management frames ask for a per-frame TX status report.
@@ -486,8 +487,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 	}
 	uwifi_bridge_cb(skb)->cookie = ev->cookie;
 	uwifi_bridge_cb(skb)->magic = UWIFI_BRIDGE_CB_MAGIC;
-	lkpi_txlat_mark(skb, LKPI_TXLAT_REQUEST);
-	if (g_bridge.debug) {
+	lkpi_txlat_mark(skb, LKPI_TXLAT_REQUEST);	if (g_bridge.debug) {
 		bridge_tx_ccmp(ev->frame, ev->frame_len, &ccmp_keyid,
 		    &ccmp_pn);
 		fprintf(stderr,
@@ -515,7 +515,12 @@ bridge_tx(struct uwifi_genl_event *ev)
 	 * per-TID AMPDU state and rtw88's rtw_txq_check_agg() dead on this
 	 * platform, while the same code ran on the Linux role.
 	 */
-	lkpi80211_tx(g_bridge.hw, g_bridge.vif, st != NULL ? st->sta : NULL, skb);
+	if (g_bridge.use_txq)
+		lkpi80211_tx(g_bridge.hw, g_bridge.vif,
+		    st != NULL ? st->sta : NULL, skb);
+	else
+		lkpi80211_drv_tx(g_bridge.hw, g_bridge.vif,
+		    st != NULL ? st->sta : NULL, skb);
 }
 
 static void
@@ -1072,8 +1077,15 @@ uwifi_genl_bridge_register(void)
 	 * reaper accounting were brought up on that path.
 	 * UWIFI_TX_STATUS_DATA=1 restores the per-frame request for data.
 	 */
+	g_bridge.use_txq = 1;
 	g_bridge.tx_status_data = 0;
 	g_bridge.tx_status_mgmt = 1;
+	{
+		const char *v = getenv("UWIFI_BRIDGE_TXQ");
+
+		if (v != NULL && v[0] == '0')
+			g_bridge.use_txq = 0;
+	}
 	{
 		const char *v = getenv("UWIFI_TX_STATUS_DATA");
 		const char *m = getenv("UWIFI_TX_STATUS_MGMT");
@@ -1083,8 +1095,9 @@ uwifi_genl_bridge_register(void)
 		if (m != NULL && m[0] == '0')
 			g_bridge.tx_status_mgmt = 0;
 	}
-	fprintf(stderr, "bridge: protocol=%d tx_status_data=%d "
-	    "tx_status_mgmt=%d txq=1 ampdu=1\n", UWIFI_GENL_VERSION,
+	fprintf(stderr, "bridge: protocol=%d txq=%d tx_status_data=%d "
+	    "tx_status_mgmt=%d ampdu=1\n", UWIFI_GENL_VERSION,
+	    g_bridge.use_txq,
 	    g_bridge.tx_status_data, g_bridge.tx_status_mgmt);
 	/*
 	 * The driver side of the block-ack contract: net80211 owns the ADDBA

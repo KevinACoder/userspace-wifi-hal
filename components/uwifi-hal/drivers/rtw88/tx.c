@@ -753,8 +753,9 @@ static int rtw_txq_push_skb(struct rtw_dev *rtwdev,
 	rtw_txq_check_agg(rtwdev, rtwtxq, skb);
 
 	rtw_tx_pkt_info_update(rtwdev, &pkt_info, txq->sta, skb);
-	lkpi_txlat_mark_present(skb, LKPI_TXLAT_PUSH);
-	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
+	if (rtw_debug_verbose)
+		rtw_debug_wq_frames++;
+	lkpi_txlat_mark_present(skb, LKPI_TXLAT_PUSH);	ret = rtw_hci_tx_write(rtwdev, &pkt_info, skb);
 	if (ret) {
 		rtw_err(rtwdev, "failed to write TX skb to HCI\n");
 		ieee80211_free_txskb(rtwdev->hw, skb);
@@ -813,8 +814,26 @@ void __rtw_tx_work(struct rtw_dev *rtwdev)
 void rtw_tx_work(struct work_struct *w)
 {
 	struct rtw_dev *rtwdev = container_of(w, struct rtw_dev, tx_work);
+	u64 t0 = 0, t1;
+	if (rtw_debug_verbose) {
+		t0 = lkpi_txlat_now_ns();
+		rtw_debug_wq_runs++;
+		if (rtw_debug_wq_pending_ns != 0) {
+			u64 d = t0 - rtw_debug_wq_pending_ns;
 
+			rtw_debug_wq_pending_ns = 0;
+			rtw_debug_wq_wake_ns_sum += d;
+			if (d > rtw_debug_wq_wake_ns_max)
+				rtw_debug_wq_wake_ns_max = d;
+		}
+	}
 	__rtw_tx_work(rtwdev);
+	if (rtw_debug_verbose) {
+		t1 = lkpi_txlat_now_ns();
+		rtw_debug_wq_busy_ns_sum += t1 - t0;
+		if (t1 - t0 > rtw_debug_wq_busy_ns_max)
+			rtw_debug_wq_busy_ns_max = t1 - t0;
+	}
 }
 
 void rtw_txq_init(struct rtw_dev *rtwdev, struct ieee80211_txq *txq)
