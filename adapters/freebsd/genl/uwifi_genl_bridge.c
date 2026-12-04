@@ -29,6 +29,24 @@
 #include "uwifi_genl_bridge.h"
 
 /*
+ * Where data frames enter the driver by default on this build.
+ *
+ * On the OpenBSD character-device transport the queue route costs several
+ * milliseconds per frame: the frame's own entry statements measure in
+ * microseconds, the wait sits in the queue hand-off and its worker, and the
+ * same traffic through the driver's own transmit entry runs at more than
+ * twice the rate (measured on the bench link; the management route is
+ * unaffected because its volume is trivial and it carries the association
+ * protection).  Data frames therefore take the driver entry directly there.
+ * A build that enables aggregation has to move them back to the queue route.
+ */
+#ifdef __OpenBSD__
+#define	UWIFI_TXQ_DATA_DEFAULT	0
+#else
+#define	UWIFI_TXQ_DATA_DEFAULT	1
+#endif
+
+/*
  * Per-frame bridge cookie.  The kernel assigns a 64-bit cookie to every TX
  * event and the HAL's tx_complete callback gets the same skb back, so the
  * cookie travels in the skb control block instead of a side table.  The area
@@ -102,7 +120,13 @@ struct uwifi_bridge {
 	 * keep it: the completion-reaper attribution showed the reaper depends
 	 * on the report path there).
 	 */
-	int			use_txq;	/* 0 = hand data to .tx directly */
+	int			use_txq;	/* 0 = hand every frame to .tx directly */
+	/*
+	 * Whether data frames take the queue route (1) or the driver's own
+	 * transmit entry (0).  The platform default is set where the cost
+	 * differs; management frames keep the queue route either way.
+	 */
+	int			txq_data;
 	int			tx_status_data;
 	/*
 	 * Whether management frames ask for a per-frame TX status report.
@@ -395,6 +419,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 	struct ieee80211_tx_info *info;
 	const uint8_t *frame;
 	uint8_t fc0;
+	bool is_data;
 	int ccmp_keyid = -1;
 	uint64_t ccmp_pn = 0;
 
@@ -404,6 +429,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 	}
 	frame = ev->frame;
 	fc0 = frame[0];
+	is_data = ((fc0 & 0x0c) == 0x08);
 	stat_inc(&g_bridge.stats.tx_ev);
 	/*
 	 * Access point: the userspace driver needs the per-peer station (mac id,
@@ -429,7 +455,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 			stat_inc(&g_bridge.stats.tx_other_mgmt);
 			break;
 		}
-	} else if ((fc0 & 0x0c) == 0x08) {	/* data */
+	} else if (is_data) {
 		stat_inc(&g_bridge.stats.tx_data);
 	}
 	/*
@@ -515,7 +541,7 @@ bridge_tx(struct uwifi_genl_event *ev)
 	 * per-TID AMPDU state and rtw88's rtw_txq_check_agg() dead on this
 	 * platform, while the same code ran on the Linux role.
 	 */
-	if (g_bridge.use_txq)
+	if (g_bridge.use_txq && (g_bridge.txq_data || !is_data))
 		lkpi80211_tx(g_bridge.hw, g_bridge.vif,
 		    st != NULL ? st->sta : NULL, skb);
 	else
@@ -1078,13 +1104,17 @@ uwifi_genl_bridge_register(void)
 	 * UWIFI_TX_STATUS_DATA=1 restores the per-frame request for data.
 	 */
 	g_bridge.use_txq = 1;
+	g_bridge.txq_data = UWIFI_TXQ_DATA_DEFAULT;
 	g_bridge.tx_status_data = 0;
 	g_bridge.tx_status_mgmt = 1;
 	{
 		const char *v = getenv("UWIFI_BRIDGE_TXQ");
+		const char *d = getenv("UWIFI_BRIDGE_TXQ_DATA");
 
 		if (v != NULL && v[0] == '0')
 			g_bridge.use_txq = 0;
+		if (d != NULL)
+			g_bridge.txq_data = (d[0] != '0');
 	}
 	{
 		const char *v = getenv("UWIFI_TX_STATUS_DATA");
@@ -1095,9 +1125,9 @@ uwifi_genl_bridge_register(void)
 		if (m != NULL && m[0] == '0')
 			g_bridge.tx_status_mgmt = 0;
 	}
-	fprintf(stderr, "bridge: protocol=%d txq=%d tx_status_data=%d "
-	    "tx_status_mgmt=%d ampdu=1\n", UWIFI_GENL_VERSION,
-	    g_bridge.use_txq,
+	fprintf(stderr, "bridge: protocol=%d txq=%d txq_data=%d "
+	    "tx_status_data=%d tx_status_mgmt=%d ampdu=1\n",
+	    UWIFI_GENL_VERSION, g_bridge.use_txq, g_bridge.txq_data,
 	    g_bridge.tx_status_data, g_bridge.tx_status_mgmt);
 	/*
 	 * The driver side of the block-ack contract: net80211 owns the ADDBA
