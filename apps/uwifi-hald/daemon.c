@@ -100,7 +100,13 @@ uwifi_daemon_run(const char *fw_dir, const char *chip_name)
 		const char *txovr = getenv("UWIFI_TX_DESC_OVERRIDE");
 		const char *noampdu = getenv("UWIFI_TX_NO_AMPDU");
 
-		rtw_debug_verbose = (verbose != NULL);
+		/*
+		 * A value, not the mere presence: a harness that spells out
+		 * "=0" must not turn the verbose path on.  It did once, and
+		 * the extra per-frame logging was slow enough to time the
+		 * radio's register traffic out.
+		 */
+		rtw_debug_verbose = (verbose != NULL && verbose[0] != '0');
 		/* Diagnostic (off by default): print the descriptor rate/rate_id/
 		 * mac_id of the first N data frames.  A negative value prints every
 		 * data frame (a runaway log). */

@@ -1740,6 +1740,7 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	struct uwifi_libusb *usb;
 	libusb_device *ldev = NULL;
 	libusb_device_handle *handle = NULL;
+	const char *debug, *stats;
 	int rc;
 	int i;
 
@@ -1836,8 +1837,11 @@ uwifi_libusb_open(uint16_t vid, uint16_t pid, char *err, size_t errlen)
 	 */
 	lkpi_usb_force_sync_set(false);
 	usb->stop = 0;
-	usb->debug = getenv("UWIFI_LIBUSB_DEBUG") != NULL;
-	usb->usb_stats = getenv("UWIFI_USB_STATS") != NULL;
+	/* values, not presence: "=0" must mean off */
+	debug = getenv("UWIFI_LIBUSB_DEBUG");
+	stats = getenv("UWIFI_USB_STATS");
+	usb->debug = (debug != NULL && debug[0] != '0');
+	usb->usb_stats = (stats != NULL && stats[0] != '0');
 	if (pthread_create(&usb->event_thread, NULL,
 	    uwifi_libusb_event_thread, usb) != 0) {
 		snprintf(err, errlen, "cannot start libusb event thread");
